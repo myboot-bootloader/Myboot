@@ -18,6 +18,7 @@ extern crate alloc;
 
 pub mod idlist;
 pub mod marker;
+pub mod persisted;
 pub mod reconcile;
 
 use alloc::collections::BTreeMap;

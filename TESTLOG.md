@@ -638,3 +638,79 @@ transaction 11/0. clippy clean.
   - `family` groups generations by volume;
   - `max_tries = 0` is treated as 1;
   - idlist round-trip/cap/dedupe.
+
+## 2026-10-24 — R4: UEFI watchdog (one commit with R5/R6; see below)
+
+- `platform/src/watchdog.rs` (new): `disarm()` and `arm(secs)` over uefi 0.33
+  `boot::set_watchdog_timer(usize, u64, Option<&mut [u16]>)`. Code 0x10000 (≤0xFFFF is
+  reserved for firmware).
+- Engine: disarm first thing in `run()`; `arm(watchdog_secs)` right before `launch`;
+  disarm again if a handoff returns. Config `[transaction] watchdog_secs`, default 300
+  (`DEFAULT_WATCHDOG_SECS`), 0 = don't arm. Parsed and tested in `config`.
+- **T-W1 after R4:** 7 min idle at the menu, ONE `myboot: scanning`, no reset. Before R4 it
+  reset; see the verification entry.
+- **T-W2:** scratch EFI app that spins forever as the default loader, `watchdog_secs = 20`.
+  Handoff at +8 s, back in MyBoot at +29 s (20 s + firmware), repeating. Without counting
+  (that loader's family had never confirmed) the hang is retried forever. This is the D2
+  trade-off, by design.
+
+## 2026-10-24 — R5 + R6: policy honours exhaustion; engine wires reconcile end to end
+
+- **R5** `policy`: `History::exhausted`. One-shot, preferred and healthiest picks skip
+  exhausted entries. `decide()` returns None when everything is exhausted. 3 tests (8/0).
+- **R6 ports:** `VarStore::set_volatile`.
+  - The UEFI adapter uses BS|RT without NV.
+  - The mock keeps volatile names separately, with `reset()` and `nv_writes()`.
+  - 1 test.
+- **R6 `transaction::persisted`** (new, pure; placed in transaction, not engine, so it can
+  be host-tested): `read`, `apply` (returns failures), `publish_session` (volatile
+  `BootSession = "<entry>\t<session-hex>"`). Boot-cycle simulation tests with the mock:
+  - **one NV write per ordinary confirmed boot**; the first confirmation writes 3, once;
+  - exhaustion after max_tries;
+  - the session is volatile;
+  - corrupt state reads as absent.
+- **R6 engine:**
+  - `load_config` moved before stage 1; counting = `cfg.confirm`, false without a valid
+    config.
+  - read → `reconcile` → `apply` (failures logged), with a log line
+    `reconcile marker=… exhausted=N counting=… writes=M`.
+  - `build_history` takes last_good and exhausted from reconcile.
+  - `present()` returns `Choice { id, cmdline, manual }`. There is no countdown when
+    policy has no automatic choice. Headless with nothing auto-selectable: warns and
+    retries the first bootable entry afresh, so it never dead-ends.
+  - The candidate loop seeds tries from reconcile; a manual pick drops its seed (fresh
+    attempt). It arms the marker with `next_attempt` and publishes BootSession.
+  - Deleted: the no-op `load_tries`/`persist_tries` and `reconcile_previous_boot` (with its
+    false comment). `marker::clear` is no longer called; the marker is simply overwritten.
+
+QEMU, using a scratch "OS" fixture `testos.efi` (outside the repo). It reads BootSession;
+on its first run per entry it blesses by flipping only the marker flag, later runs reset
+without blessing; a `TESTOS_NEVER_BLESS` build never blesses.
+- **T-C1 (KVM)** passes. Windows → testos:
+  - boot 1 blessed; boot 2 reconcile writes=2 (LastGood + BlessSeen);
+  - boots 3–4 counted as attempts 2–3;
+  - boot 5 `exhausted=1 writes=1` → handoff to Ubuntu (UEFI shell banner).
+- **T-C2 (KVM)** passes. Never-blessing testos: attempts 1→4 unconfirmed, every reconcile
+  `exhausted=0 writes=0`. Never exhausted.
+- **T-C3 (TCG)** passes. Both entries are testos:
+  - Windows exhausted, then Linux blessed once, then exhausted (`exhausted=2 writes=1`);
+  - **no handoff for 12 s** and the screenshot shows the menu WITHOUT the auto-boot
+    countdown;
+  - Enter → `armed 'windows' attempt=1` (manual fresh attempt), which stays exhausted
+    afterwards because it never confirmed.
+
+Ran: host **162/0**, fmt/clippy clean, host-cli builds, smoke 6/6.
+
+Environment flake, characterised and NOT caused by MyBoot. Under KVM, OVMF intermittently
+stalls: at process start, or after a reset. It prints only console escapes and never
+reaches the boot option. A control with no MyBoot (the fixture as BOOTX64, resetting in a
+loop) stalls too: on its first attempt, and again after 31 resets. Things ruled out: OVMF
+variable store fill (about 22 KB used; deleted records are mostly OVMF's
+ConOut/ConIn/ErrOut) and vvfat (a raw FAT image stalls too). Under TCG: no stalls across
+the 10-boot T-C3 run. Multi-reboot QEMU tests should use TCG or retries.
+
+Not done / follow-ups:
+- The menu does not mark exhausted entries; they still read "healthy".
+- `health`'s `last_result` (P9) is still never set from a real failure.
+- The scratch fixtures (`hang.efi`, `testos.efi`) are not in the repo. Committing them as
+  test fixtures plus a pyboot scenario would make T-W2/T-C1..3 repeatable.

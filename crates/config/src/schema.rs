@@ -40,6 +40,9 @@ pub struct Config {
     pub policy: PolicyKind,
     pub confirm: bool,
     pub max_tries: u8,
+    /// UEFI watchdog budget (seconds) given to the chosen loader at handoff;
+    /// 0 = leave it disarmed. Default 300, what firmware gives a boot option.
+    pub watchdog_secs: u32,
     pub rollback: RollbackKind,
     pub entries: Vec<EntrySpec>,
 }
@@ -57,6 +60,10 @@ pub enum ConfigError {
     /// `default` names an entry id that is not declared.
     UnknownDefault(String),
 }
+
+/// The UEFI spec's boot-option watchdog: firmware arms 5 minutes before it
+/// starts a boot option, so a loader started by MyBoot gets the same budget.
+pub const DEFAULT_WATCHDOG_SECS: u32 = 300;
 
 /// The `default` value that pins nothing (what every installer writes).
 pub const AUTO_DEFAULT: &str = "auto";
@@ -112,6 +119,11 @@ impl Config {
         if max_tries == 0 {
             return Err(ConfigError::Invalid("max_tries"));
         }
+        let watchdog_secs = match tx.and_then(|t| t.get("watchdog_secs")) {
+            Some(v) => u32::try_from(v.as_int().ok_or(ConfigError::Invalid("watchdog_secs"))?)
+                .map_err(|_| ConfigError::Invalid("watchdog_secs"))?,
+            None => DEFAULT_WATCHDOG_SECS,
+        };
 
         let rollback = match doc
             .tables_named("recovery")
@@ -167,6 +179,7 @@ impl Config {
             policy,
             confirm,
             max_tries,
+            watchdog_secs,
             rollback,
             entries,
         })
@@ -285,5 +298,28 @@ mod tests {
         assert_eq!(auto.pinned_default(), None);
         let named = Config::parse("default = \"win\"\n[[entry]]\nid = \"win\"\n").unwrap();
         assert_eq!(named.pinned_default(), Some("win"));
+    }
+
+    #[test]
+    fn watchdog_secs_defaults_to_300_parses_and_rejects_bad_values() {
+        let base = "default = \"auto\"\n[transaction]\n";
+        assert_eq!(
+            Config::parse(base).unwrap().watchdog_secs,
+            DEFAULT_WATCHDOG_SECS
+        );
+        let off = alloc::format!("{base}watchdog_secs = 0\n");
+        assert_eq!(Config::parse(&off).unwrap().watchdog_secs, 0);
+        let twenty = alloc::format!("{base}watchdog_secs = 20\n");
+        assert_eq!(Config::parse(&twenty).unwrap().watchdog_secs, 20);
+        let neg = alloc::format!("{base}watchdog_secs = -1\n");
+        assert_eq!(
+            Config::parse(&neg),
+            Err(ConfigError::Invalid("watchdog_secs"))
+        );
+        let text = alloc::format!("{base}watchdog_secs = \"x\"\n");
+        assert_eq!(
+            Config::parse(&text),
+            Err(ConfigError::Invalid("watchdog_secs"))
+        );
     }
 }

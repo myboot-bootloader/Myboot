@@ -1,7 +1,6 @@
 //! The boot pipeline (report §3.3). Sequences the pure components and performs
 //! the firmware I/O through the `platform` adapters.
 extern crate alloc;
-use alloc::collections::BTreeMap;
 use core::time::Duration;
 
 use uefi::proto::console::text::{Key, ScanCode};
@@ -9,7 +8,7 @@ use uefi::{boot, Status};
 
 use graph::{BootGraph, EntryId};
 use platform::{gop::Framebuffer, UefiVarStore};
-use ports::{FileStore, VarStore};
+use ports::FileStore;
 use providers::LaunchPlan;
 use transaction::{marker, Transaction};
 use ui_gfx::menu::{InputEvent, Menu, MenuOutcome};
@@ -28,6 +27,9 @@ pub enum EngineError {
 
 /// Run the whole pipeline. See the module list in `lib.rs` for the nine stages.
 pub fn run() -> Result<core::convert::Infallible, EngineError> {
+    // MyBoot is interactive: stop the firmware's 5-minute boot-option watchdog
+    // (re-armed for the chosen loader just before handoff).
+    platform::watchdog::disarm();
     let mut vars = UefiVarStore::new();
     // Stage timing (no-op unless built with the `boot-timing` feature).
     let mut clock = crate::timing::StageClock::start();
@@ -41,11 +43,30 @@ pub fn run() -> Result<core::convert::Infallible, EngineError> {
     clock.lap("enumerate");
     log::info!("myboot: scanning {} volume(s)", fs.len());
 
-    // (1) persisted state + pending marker
-    let pending = marker::read(&vars).ok().flatten();
-    // Kept for the attempt counter at Stage (reconcile consumes `pending`).
-    let previous_marker = pending.clone();
-    // Per-boot nonce for the marker: unique per boot, not secret.
+    // (1) config + persisted state, reconciled against the previous boot. The
+    //     config comes first because reconcile needs max_tries and `confirm`.
+    //     Counting is OFF without a valid config, so a missing or rejected
+    //     config can never exhaust an entry.
+    let cfg = load_config(&fs);
+    let max_tries = cfg.as_ref().map(|c| c.max_tries).unwrap_or(2);
+    let counting = cfg.as_ref().map(|c| c.confirm).unwrap_or(false);
+    let persisted = transaction::persisted::read(&vars);
+    let rec = transaction::reconcile::reconcile(&persisted, max_tries, counting);
+    for (w, e) in transaction::persisted::apply(&mut vars, &rec.writes) {
+        log::warn!("myboot: boot-state write {w:?} failed ({e:?})");
+    }
+    log::info!(
+        "myboot: reconcile marker={:?} last_good={:?} exhausted={} counting={} writes={}",
+        persisted
+            .marker
+            .as_ref()
+            .map(|m| (m.entry.as_str(), m.confirmed, m.attempt)),
+        rec.last_good.as_ref().map(|i| i.as_str()),
+        rec.exhausted.len(),
+        counting,
+        rec.writes.len()
+    );
+    // Per-boot nonce for the marker and BootSession: unique per boot, not secret.
     let session = arch::x86_64::tsc::read_tsc();
 
     // (2) discover → Boot Graph, per volume so each entry knows which disk it came
@@ -120,16 +141,9 @@ pub fn run() -> Result<core::convert::Infallible, EngineError> {
         );
     }
 
-    // (4) reconcile the previous boot: if a marker is pending and the OS did not
-    //     bless it, that boot FAILED — record it so policy avoids it. If it was
-    //     confirmed, record last-good. Then clear the marker.
-    reconcile_previous_boot(&mut vars, &graph, pending);
-
-    // (5) load + validate config (best-effort: fall back to defaults if absent)
-    let cfg = load_config(&fs);
-
-    // (6) decide the default (deterministic, explainable)
-    let history = build_history(&vars, &cfg);
+    // (6) decide the default (deterministic, explainable). Exhausted entries are
+    //     never chosen automatically; reconcile (stage 1) supplies them.
+    let history = build_history(&rec, &cfg);
     let strategy = map_strategy(&cfg);
     let decision = policy::decide(&graph, &history, strategy);
 
@@ -137,7 +151,11 @@ pub fn run() -> Result<core::convert::Infallible, EngineError> {
 
     // (7) present the menu and get the user's (or timeout's) choice, plus an
     //     optional edited kernel command line (the "E" hotkey).
-    let (chosen, cmd_override) = match present(&graph, &decision, timeout_secs(&cfg)) {
+    let Choice {
+        id: chosen,
+        cmdline: cmd_override,
+        manual,
+    } = match present(&graph, &decision, timeout_secs(&cfg)) {
         Some(sel) => sel,
         None => return Err(EngineError::NoBootableEntries),
     };
@@ -156,7 +174,10 @@ pub fn run() -> Result<core::convert::Infallible, EngineError> {
     // (9) try each candidate through the transaction + handoff until one hands
     //     off. `launch` only returns on FAILURE (on success the machine leaves
     //     MyBoot forever), so any returned error just moves us to the next.
-    let max_tries = cfg.as_ref().map(|c| c.max_tries).unwrap_or(2);
+    let watchdog_secs = cfg
+        .as_ref()
+        .map(|c| c.watchdog_secs)
+        .unwrap_or(config::schema::DEFAULT_WATCHDOG_SECS);
     for cand in &candidates {
         // Can we even build a launch plan? Check first so an unplannable entry
         // never wastes one of its attempts.
@@ -177,9 +198,13 @@ pub fn run() -> Result<core::convert::Infallible, EngineError> {
 
         // Transaction up to the point of handoff (charges the attempt, arms the
         // marker). `select` refuses an entry that is unbootable or out of tries,
-        // so exhausted candidates are skipped here.
-        let tries = load_tries(&vars, max_tries);
-        let mut tx = Transaction::new(max_tries, tries, history.last_good.clone());
+        // so exhausted candidates are skipped here, except an entry the user
+        // picked by hand: that is a deliberate, fresh attempt.
+        let mut tries = rec.tries_left.clone();
+        if manual && cand == &chosen {
+            tries.remove(cand);
+        }
+        let mut tx = Transaction::new(max_tries, tries, rec.last_good.clone());
         if tx.select(&graph, cand).is_err() {
             continue;
         }
@@ -187,19 +212,30 @@ pub fn run() -> Result<core::convert::Infallible, EngineError> {
             continue;
         }
         if let Ok(transaction::Effect::ChargeAttempt(id)) = tx.stage() {
-            persist_tries(&mut vars, &tx, &graph);
-            // arm BEFORE handoff; consecutive unconfirmed attempts of the same
-            // entry count up (marker v2).
-            let attempt = marker::next_attempt(previous_marker.as_ref(), &id);
-            let _ = marker::arm(&mut vars, &id, attempt, session);
+            // Arm BEFORE handoff: the one NV write of an ordinary boot. Consecutive
+            // unconfirmed attempts of the same entry count up (marker v2); the
+            // volatile BootSession lets the OS agent prove this boot was ours.
+            let attempt = marker::next_attempt(persisted.marker.as_ref(), &id);
+            if let Err(e) = marker::arm(&mut vars, &id, attempt, session) {
+                log::warn!("myboot: could not arm boot marker ({e:?})");
+            }
+            if let Err(e) = transaction::persisted::publish_session(&mut vars, &id, session) {
+                log::warn!("myboot: could not publish BootSession ({e:?})");
+            }
+            log::info!("myboot: armed '{}' attempt={attempt}", id.as_str());
         }
         let _ = tx.launch();
 
         log::info!("myboot: handing off to '{}'", cand.as_str());
         let volume = graph.find(cand).and_then(|e| e.volume.clone());
+        // The loader gets the boot-option watchdog budget firmware would give it;
+        // a hang before ExitBootServices then resets into MyBoot, which counts it.
+        platform::watchdog::arm(watchdog_secs);
         match launch(plan, &fs, volume.as_deref()) {
             Ok(never) => match never {}, // Infallible: success never returns
             Err(e) => {
+                // Control is back in MyBoot (the boot manager): disarm, per spec.
+                platform::watchdog::disarm();
                 log::warn!(
                     "myboot: handoff to '{}' failed ({:?}); trying next",
                     cand.as_str(),
@@ -219,24 +255,6 @@ pub fn run() -> Result<core::convert::Infallible, EngineError> {
 }
 
 // ---- stage helpers ----
-
-fn reconcile_previous_boot<V: VarStore>(
-    vars: &mut V,
-    graph: &BootGraph,
-    pending: Option<marker::Marker>,
-) {
-    if let Some(m) = pending {
-        if m.confirmed {
-            // The OS blessed the boot: record last-good and restore its tries.
-            let _ = persistence::nvram::StateStore::new(vars).set_last_good(&m.entry);
-        }
-        // else: unconfirmed → treated as a failure; the charged attempt already
-        // reduced its tries at the previous Stage, so policy will avoid it if it
-        // has run out. Nothing more to do here beyond clearing the marker.
-        let _ = marker::clear(vars);
-        let _ = graph; // graph consulted by policy in stage 6
-    }
-}
 
 fn load_config<F: FileStore>(fs: &F) -> Option<config::Config> {
     let bytes = fs.read("\\EFI\\MyBoot\\config.toml").ok()?;
@@ -259,7 +277,10 @@ fn load_config<F: FileStore>(fs: &F) -> Option<config::Config> {
     }
 }
 
-fn build_history<V: VarStore>(vars: &V, cfg: &Option<config::Config>) -> policy::History {
+fn build_history(
+    rec: &transaction::reconcile::Reconciled,
+    cfg: &Option<config::Config>,
+) -> policy::History {
     policy::History {
         // `default = "auto"` pins nothing, so policy falls through to last-good /
         // healthiest instead of looking up an entry literally named "auto".
@@ -267,8 +288,13 @@ fn build_history<V: VarStore>(vars: &V, cfg: &Option<config::Config>) -> policy:
             .as_ref()
             .and_then(|c| c.pinned_default())
             .map(EntryId::from_raw),
-        last_good: persistence::nvram::read_last_good(vars).ok().flatten(),
+        last_good: rec.last_good.clone(),
         one_shot: None, // one-shot handling is a host-CLI/marker concern
+        exhausted: rec
+            .exhausted
+            .iter()
+            .map(|e| EntryId::from_raw(e.clone()))
+            .collect(),
     }
 }
 
@@ -283,36 +309,52 @@ fn timeout_secs(cfg: &Option<config::Config>) -> u16 {
     cfg.as_ref().map(|c| c.timeout_secs).unwrap_or(5)
 }
 
-fn load_tries<V: VarStore>(_vars: &V, _max: u8) -> BTreeMap<EntryId, u8> {
-    // Per-entry try counts persist in the marker/log in this build; start from
-    // defaults each boot and let confirm/fail adjust. A richer persisted map is
-    // a later refinement and does not change the transaction's guarantees.
-    BTreeMap::new()
+/// What `present` returns: the entry to boot, an optional edited command line,
+/// and whether a person chose it (a manual pick is a fresh attempt, even for an
+/// exhausted entry) or the countdown/policy did.
+struct Choice {
+    id: EntryId,
+    cmdline: Option<alloc::string::String>,
+    manual: bool,
 }
 
-fn persist_tries<V: VarStore>(_vars: &mut V, _tx: &Transaction, _graph: &BootGraph) {
-    // The attempt is recorded via the armed marker; explicit per-entry counters
-    // are written by the host CLI's bless/gc flow. No-op here keeps the boot path
-    // minimal (NVRAM writes are costly).
+impl Choice {
+    fn auto(id: EntryId) -> Self {
+        Choice {
+            id,
+            cmdline: None,
+            manual: false,
+        }
+    }
+    fn by_user(id: EntryId, cmdline: Option<alloc::string::String>) -> Self {
+        Choice {
+            id,
+            cmdline,
+            manual: true,
+        }
+    }
 }
 
-/// Present the graphical menu, honouring the timeout, and return the chosen id.
-/// Falls back to the policy decision on timeout, or the first bootable entry.
-fn present(
-    graph: &BootGraph,
-    decision: &Option<policy::Decision>,
-    timeout: u16,
-) -> Option<(EntryId, Option<alloc::string::String>)> {
+/// Present the graphical menu, honouring the timeout, and return the choice.
+/// With no automatic choice (every bootable entry exhausted) there is no
+/// countdown: the menu waits for the user instead of auto-booting.
+fn present(graph: &BootGraph, decision: &Option<policy::Decision>, timeout: u16) -> Option<Choice> {
     // Acquire graphics; if unavailable, auto-select the decision (headless).
     let mut fb = match Framebuffer::acquire() {
         Ok(fb) => fb,
         Err(e) => {
             log::info!("myboot: GOP unavailable ({e:?}); selecting headlessly");
-            return decision
-                .as_ref()
-                .map(|d| d.chosen.clone())
-                .or_else(|| graph.bootable().next().map(|e| e.id.clone()))
-                .map(|id| (id, None));
+            if let Some(d) = decision {
+                return Some(Choice::auto(d.chosen.clone()));
+            }
+            // Nobody can pick and nothing is auto-selectable (all exhausted):
+            // waiting would dead-end, so retry the first bootable entry afresh.
+            let first = graph.bootable().next()?;
+            log::warn!(
+                "myboot: no automatic choice left; headless retry of '{}'",
+                first.id.as_str()
+            );
+            return Some(Choice::by_user(first.id.clone(), None));
         }
     };
 
@@ -328,7 +370,8 @@ fn present(
 
     let deadline_ticks = timeout as u64; // one tick ≈ 1s via stall loop below
     let mut elapsed = 0u64;
-    let mut counting = deadline_ticks != 0;
+    // No countdown when policy has no automatic choice (all exhausted).
+    let mut counting = deadline_ticks != 0 && decision.is_some();
 
     loop {
         // draw (with the live auto-boot countdown, or None once cancelled)
@@ -348,15 +391,15 @@ fn present(
             Some(ev) => {
                 counting = false; // any key cancels auto-boot
                 match menu.handle(ev) {
-                    MenuOutcome::Boot(id) => return Some((id, None)),
+                    MenuOutcome::Boot(id) => return Some(Choice::by_user(id, None)),
                     MenuOutcome::EditCmdline(id) => {
                         if let Some(cmd) = edit_cmdline(&mut fb, &menu) {
-                            return Some((id, Some(cmd)));
+                            return Some(Choice::by_user(id, Some(cmd)));
                         }
                     }
                     MenuOutcome::Recovery => {
                         if let Some(id) = recovery_screen(graph, &mut fb, None) {
-                            return Some((id, None));
+                            return Some(Choice::by_user(id, None));
                         }
                     }
                     MenuOutcome::Firmware => to_firmware(), // resets; only returns on failure
@@ -369,8 +412,8 @@ fn present(
                     elapsed += 1;
                     if elapsed >= deadline_ticks {
                         return match menu.handle(InputEvent::Timeout) {
-                            MenuOutcome::Boot(id) => Some((id, None)),
-                            _ => decision.as_ref().map(|d| (d.chosen.clone(), None)),
+                            MenuOutcome::Boot(id) => Some(Choice::auto(id)),
+                            _ => decision.as_ref().map(|d| Choice::auto(d.chosen.clone())),
                         };
                     }
                 }

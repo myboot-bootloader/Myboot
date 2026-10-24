@@ -118,4 +118,27 @@ mod tests {
         );
         assert_eq!(fs.list_dir_meta("\\nope"), Err(IoError::NotFound));
     }
+
+    #[test]
+    fn volatile_vars_survive_until_reset_and_are_not_nv_writes() {
+        let mut vs = MockVarStore::new();
+        vs.set(VarNamespace::Vendor, "BootAttempt", b"0\tx")
+            .unwrap();
+        vs.set_volatile(VarNamespace::Vendor, "BootSession", b"x\t1")
+            .unwrap();
+        assert_eq!(vs.nv_writes(), 1, "volatile set is not a flash write");
+        assert_eq!(
+            vs.get(VarNamespace::Vendor, "BootSession").unwrap(),
+            b"x\t1".to_vec()
+        );
+        vs.reset();
+        assert_eq!(
+            vs.get(VarNamespace::Vendor, "BootSession"),
+            Err(IoError::NotFound)
+        );
+        assert_eq!(
+            vs.get(VarNamespace::Vendor, "BootAttempt").unwrap(),
+            b"0\tx".to_vec()
+        );
+    }
 }

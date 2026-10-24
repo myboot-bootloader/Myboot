@@ -212,6 +212,7 @@ name = "transaction"
 version = "0.0.0"
 dependencies = [
  "graph",
+ "persistence",
  "ports",
 ]
 

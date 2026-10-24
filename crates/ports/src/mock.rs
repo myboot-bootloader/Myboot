@@ -5,7 +5,7 @@ extern crate alloc;
 use crate::error::{IoError, IoResult, VarNamespace};
 use crate::meta::DirEntryMeta;
 use crate::traits::{FileStore, VarStore};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -13,10 +13,29 @@ use alloc::vec::Vec;
 pub struct MockVarStore {
     global: BTreeMap<String, Vec<u8>>,
     vendor: BTreeMap<String, Vec<u8>>,
+    /// (namespace is vendor?, name) of variables set with `set_volatile`.
+    volatile: BTreeSet<(bool, String)>,
+    /// Non-volatile writes (`set` + `delete`) since creation: flash wear.
+    nv_writes: usize,
 }
 impl MockVarStore {
     pub fn new() -> Self {
         Self::default()
+    }
+    /// Simulate a reset: volatile variables vanish, non-volatile ones stay.
+    pub fn reset(&mut self) {
+        for (vendor, name) in core::mem::take(&mut self.volatile) {
+            let ns = if vendor {
+                VarNamespace::Vendor
+            } else {
+                VarNamespace::Global
+            };
+            self.map_mut(ns).remove(&name);
+        }
+    }
+    /// Number of non-volatile writes so far (`set` and `delete`).
+    pub fn nv_writes(&self) -> usize {
+        self.nv_writes
     }
     fn map(&self, ns: VarNamespace) -> &BTreeMap<String, Vec<u8>> {
         match ns {
@@ -36,10 +55,20 @@ impl VarStore for MockVarStore {
         self.map(ns).get(name).cloned().ok_or(IoError::NotFound)
     }
     fn set(&mut self, ns: VarNamespace, name: &str, value: &[u8]) -> IoResult<()> {
+        self.nv_writes += 1;
+        self.volatile
+            .remove(&(ns == VarNamespace::Vendor, name.to_string()));
+        self.map_mut(ns).insert(name.to_string(), value.to_vec());
+        Ok(())
+    }
+    fn set_volatile(&mut self, ns: VarNamespace, name: &str, value: &[u8]) -> IoResult<()> {
+        self.volatile
+            .insert((ns == VarNamespace::Vendor, name.to_string()));
         self.map_mut(ns).insert(name.to_string(), value.to_vec());
         Ok(())
     }
     fn delete(&mut self, ns: VarNamespace, name: &str) -> IoResult<()> {
+        self.nv_writes += 1;
         self.map_mut(ns).remove(name);
         Ok(())
     }

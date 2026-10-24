@@ -12,6 +12,9 @@ use alloc::vec::Vec;
 pub trait VarStore {
     fn get(&self, ns: VarNamespace, name: &str) -> IoResult<Vec<u8>>;
     fn set(&mut self, ns: VarNamespace, name: &str, value: &[u8]) -> IoResult<()>;
+    /// Set a VOLATILE variable (boot-service + runtime access, NOT non-volatile):
+    /// readable by the booted OS until the next reset, never written to flash.
+    fn set_volatile(&mut self, ns: VarNamespace, name: &str, value: &[u8]) -> IoResult<()>;
     /// Delete a variable. Deleting an absent variable is Ok (idempotent).
     fn delete(&mut self, ns: VarNamespace, name: &str) -> IoResult<()>;
     fn list(&self, ns: VarNamespace) -> IoResult<Vec<String>>;
