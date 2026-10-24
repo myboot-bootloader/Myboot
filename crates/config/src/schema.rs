@@ -58,7 +58,19 @@ pub enum ConfigError {
     UnknownDefault(String),
 }
 
+/// The `default` value that pins nothing (what every installer writes).
+pub const AUTO_DEFAULT: &str = "auto";
+
 impl Config {
+    /// The pinned default entry id, or `None` for `default = "auto"`.
+    pub fn pinned_default(&self) -> Option<&str> {
+        if self.default == AUTO_DEFAULT {
+            None
+        } else {
+            Some(self.default.as_str())
+        }
+    }
+
     /// Parse and validate the config from raw ESP bytes.
     pub fn parse(input: &str) -> Result<Config, ConfigError> {
         let doc = toml::parse(input).map_err(|e| ConfigError::Parse {
@@ -143,7 +155,8 @@ impl Config {
 
         // `default` must resolve to a declared entry OR a well-known dynamic id
         // (e.g. "nixos.current" is resolved at discovery time, not declared here).
-        let is_dynamic = default.contains('.');
+        // "auto" = no pinned default: the policy picks last-good / healthiest.
+        let is_dynamic = default == AUTO_DEFAULT || default.contains('.');
         if !is_dynamic && !entries.iter().any(|e| e.id == default) {
             return Err(ConfigError::UnknownDefault(default));
         }
@@ -233,5 +246,44 @@ mod tests {
             Config::parse(c).unwrap_err(),
             ConfigError::Invalid("max_tries")
         );
+    }
+
+    /// Extract the text between two markers (the config block an installer writes).
+    fn block<'a>(src: &'a str, open: &str, close: &str) -> &'a str {
+        let start = src.find(open).expect("open marker") + open.len();
+        let len = src[start..].find(close).expect("close marker");
+        &src[start..start + len]
+    }
+
+    fn assert_installer_config(text: &str, who: &str) {
+        let cfg = Config::parse(text).unwrap_or_else(|e| panic!("{who} config rejected: {e:?}"));
+        assert_eq!(cfg.pinned_default(), None, "{who}: default must be auto");
+        assert_eq!(cfg.timeout_secs, 5, "{who}");
+        assert_eq!(cfg.max_tries, 3, "{who}");
+        assert!(cfg.confirm, "{who}");
+        assert_eq!(cfg.rollback, RollbackKind::LastGood, "{who}");
+    }
+
+    #[test]
+    fn every_installer_writes_a_config_the_firmware_parser_accepts() {
+        // The EXACT text each installer writes. All three used to be rejected
+        // (UnknownDefault + keys the schema never reads), so every installed
+        // MyBoot silently ran on built-in defaults.
+        assert_installer_config(
+            include_str!("../../../host-cli/src/default_config.toml"),
+            "myboot install",
+        );
+        let sh = include_str!("../../../install.sh");
+        assert_installer_config(block(sh, "<<'CFG'\n", "\nCFG"), "install.sh");
+        let ps1 = include_str!("../../../install.ps1");
+        assert_installer_config(block(ps1, "$cfg = @'\n", "\n'@"), "install.ps1");
+    }
+
+    #[test]
+    fn auto_default_pins_nothing_and_named_default_is_pinned() {
+        let auto = Config::parse("default = \"auto\"\n").unwrap();
+        assert_eq!(auto.pinned_default(), None);
+        let named = Config::parse("default = \"win\"\n[[entry]]\nid = \"win\"\n").unwrap();
+        assert_eq!(named.pinned_default(), Some("win"));
     }
 }

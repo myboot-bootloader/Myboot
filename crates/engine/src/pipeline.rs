@@ -234,12 +234,32 @@ fn reconcile_previous_boot<V: VarStore>(
 fn load_config<F: FileStore>(fs: &F) -> Option<config::Config> {
     let bytes = fs.read("\\EFI\\MyBoot\\config.toml").ok()?;
     let text = core::str::from_utf8(&bytes).ok()?;
-    config::Config::parse(text).ok()
+    // A rejected config must be visible: it silently means built-in defaults.
+    match config::Config::parse(text) {
+        Ok(c) => {
+            log::info!(
+                "myboot: config loaded (timeout={} max_tries={} confirm={})",
+                c.timeout_secs,
+                c.max_tries,
+                c.confirm
+            );
+            Some(c)
+        }
+        Err(e) => {
+            log::warn!("myboot: config.toml rejected ({e:?}); using defaults");
+            None
+        }
+    }
 }
 
 fn build_history<V: VarStore>(vars: &V, cfg: &Option<config::Config>) -> policy::History {
     policy::History {
-        configured_default: cfg.as_ref().map(|c| EntryId::from_raw(c.default.clone())),
+        // `default = "auto"` pins nothing, so policy falls through to last-good /
+        // healthiest instead of looking up an entry literally named "auto".
+        configured_default: cfg
+            .as_ref()
+            .and_then(|c| c.pinned_default())
+            .map(EntryId::from_raw),
         last_good: persistence::nvram::read_last_good(vars).ok().flatten(),
         one_shot: None, // one-shot handling is a host-CLI/marker concern
     }

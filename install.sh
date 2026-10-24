@@ -84,10 +84,14 @@ if [ ! -e "$DEST/config.toml" ]; then
   cat > "$DEST/config.toml" <<'CFG'
 # MyBoot configuration (created by install.sh; safe to edit).
 default = "auto"
-timeout_secs = 5
+timeout = 5
 policy = "last-good-then-default"
+
+[transaction]
 confirm = true
 max_tries = 3
+
+[recovery]
 rollback = "last-good"
 CFG
   say "created $DEST/config.toml"

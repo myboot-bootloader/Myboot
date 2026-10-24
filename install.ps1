@@ -166,10 +166,14 @@ try {
             $cfg = @'
 # MyBoot configuration (created by install.ps1; safe to edit).
 default = "auto"
-timeout_secs = 5
+timeout = 5
 policy = "last-good-then-default"
+
+[transaction]
 confirm = true
 max_tries = 3
+
+[recovery]
 rollback = "last-good"
 '@
             [IO.File]::WriteAllText($cfgPath, $cfg, (New-Object Text.ASCIIEncoding))

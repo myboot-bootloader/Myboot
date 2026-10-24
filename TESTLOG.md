@@ -525,3 +525,71 @@ Notes, not changed:
   `file` ("PE32+ executable (EFI application)"), but `file` 5.48 prints
   "PE32+ executable for EFI (application)", so that step will break when the runner's
   `file` is upgraded.
+
+## 2026-10-24 — Challenge 5 (transactional rollback): verification + decisions (branch feat/challenge-5)
+
+The implementation guide for the challenge was written against `085c650`. Each finding was
+re-checked on this tree before any code changed:
+- **P1** confirmed: `load_tries`/`persist_tries` are no-ops.
+- **P2** confirmed: an unconfirmed marker is ignored.
+- **P3** confirmed: `detect_failure`/`confirm_success`/`resolve` have no callers outside
+  `transaction`.
+- **P4** confirmed by parsing the exact installer text with `Config::parse`:
+  - `install.sh` gives `Err(UnknownDefault("auto"))`;
+  - `myboot install` gives `Err(UnknownDefault("nixos:gen-current"))`;
+  - `install.ps1` (missed by the guide) writes the same text as install.sh;
+  - `pyboot/esp.py` configs were rejected too.
+- **P5** confirmed read-only on the dev host: `lsattr` shows `----i---` on a non-standard
+  efivarfs variable and nothing on `BootOrder`.
+- **P8 reproduced** (T-W1). Smoke ESP: the countdown was cancelled with a key and the menu
+  left idle for 7 min. The machine reset: serial shows a second `myboot: scanning` with no
+  handoff before it. OVMF's 5-minute boot-option watchdog fires under MyBoot's idle menu.
+- **P9** confirmed: `last_result` is only set in a test.
+- `docs/proposals/03` does not exist in this tree, so the guide's §8 correction has no
+  target here.
+
+Reviewer decisions:
+- Scope R1–R7 + R9. R8 (Windows agent) stays a design, UNPROVEN, pending a CLAUDE.md §0.7
+  decision on `unsafe` FFI in host-cli.
+- D2: count only families that have confirmed once (`BlessSeen`), with
+  `[transaction] confirm` as the kill switch; OFF when the config is missing or rejected.
+- Track the lockfiles.
+- D3 `trial-then-last-good` deferred.
+- D4 watchdog 300 s, D5 `chattr`, D6 leave the system up, D7 defer the hardware watchdog.
+  These follow the guide's recommendations.
+
+## 2026-10-24 — C0: track Cargo.lock; flake packages build
+
+`nix build .#myboot-host` failed: the flake only sees git-tracked files, and Cargo.lock was
+ignored. Now the workspace, host-cli and xtask lockfiles are committed. The lockfile also
+pins uefi 0.33.0 / uefi-raw 0.9.0 / uefi-macros 0.17.0.
+
+`.#myboot-efi` then failed to link: cargo-auditable's ELF `myboot_audit_data.o` was
+rejected by rust-lld's PE linker. Fixed with `auditable = false` for that package.
+`.#myboot-host`, `.#myboot-efi` (PE32+ EFI app) and `.#myboot` all build.
+
+## 2026-10-24 — R1: installed config.toml now loads
+
+- All writers now emit the schema MyBoot parses: `timeout`, `[transaction] confirm/max_tries`,
+  `[recovery] rollback`, `default = "auto"`. The writers are `install.sh`, `install.ps1`,
+  `myboot install` (text moved to `host-cli/src/default_config.toml`, `include_str!`) and
+  `pyboot/esp.py`.
+- `config::schema` accepts `"auto"` and has `Config::pinned_default()` (None for auto).
+  `pipeline::build_history` uses it, so "auto" no longer looks up an entry named `auto`.
+  `load_config` now logs `config loaded (…)` or `config.toml rejected (…); using defaults`.
+- Test `every_installer_writes_a_config_the_firmware_parser_accepts` parses the EXACT text
+  from all three installers (include_str!; blocks cut out of install.sh/.ps1). It fails
+  against the old install.sh.
+- Existing installs keep their old (rejected) config until it is removed or edited.
+  install.sh/.ps1/`myboot install` never overwrite one. This needs a release note.
+
+Ran:
+- Host 139/0. pytest 14/0. fmt and clippy clean. host-cli builds. smoke 6/6.
+- QEMU serial: `myboot: config loaded (timeout=8 max_tries=3 confirm=true)`. Before R1 the
+  smoke config was rejected silently.
+
+Harness flake found, not fixed (outside this challenge). Back-to-back `qemu.run` calls stall
+about half the time: OVMF prints 146 bytes of console escapes, never reaches
+`BdsDxe: loading`, and the run times out with no MyBoot output. With a 3 s gap between runs:
+6/6 OK. This likely explains the earlier unexplained 0/2 ISO run. Suspect: the next QEMU
+starting while the previous one is still being torn down.

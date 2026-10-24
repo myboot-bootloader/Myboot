@@ -1,0 +1,21 @@
+# MyBoot configuration (created by `myboot install`; safe to edit).
+# `default = "auto"` lets MyBoot choose: the last confirmed-good entry, else the
+# healthiest one. Set it to the id of an [[entry]] below to pin a default.
+# Check edits with `myboot config path <file>`.
+
+default = "auto"
+timeout = 5
+policy = "last-good-then-default"   # or "default"
+
+[transaction]
+confirm = true
+max_tries = 3
+
+[recovery]
+rollback = "last-good"               # or "fallback" / "none"
+
+# Optional explicit entries (discovery finds most automatically):
+# [[entry]]
+# id = "windows:default"
+# method = "efi-chainload"
+# loader = "\\EFI\\Microsoft\\Boot\\bootmgfw.efi"
