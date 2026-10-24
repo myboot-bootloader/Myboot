@@ -613,3 +613,28 @@ Tests:
 - `next_attempt` resets on a different or confirmed entry and saturates.
 
 transaction 11/0. clippy clean.
+
+## 2026-10-24 — R3: transaction::idlist + transaction::reconcile (pure)
+
+- `idlist`: one-variable, newline-separated list capped at 16 items (oldest evicted).
+  Decode is total.
+- `reconcile(persisted, max_tries, counting) -> Reconciled { last_good, exhausted,
+  tries_left, writes }`.
+  - A confirmed marker records last-good (only if it changed), un-exhausts the entry, and
+    learns its family `<kind>@<volume>` into BlessSeen (only if new).
+  - An unconfirmed marker counts down only if `counting` and its family is in BlessSeen;
+    at 0 it is added to BootExhausted, once.
+  - `writes` holds only real changes, so the steady state writes nothing.
+- Deviation from the guide: with the kill switch (`counting = false`),
+  `Reconciled::exhausted` is EMPTY and the stored list is left untouched. In the guide's
+  version, R5's policy would have kept excluding previously exhausted entries even with
+  `confirm = false`.
+- Tests (11 new; transaction 22/0):
+  - countdown with exhaustion written once and idempotent re-read;
+  - confirmation (last-good + un-exhaust + learn family);
+  - no rewrite of an unchanged last-good;
+  - a never-confirmed family (Windows) is never exhausted;
+  - the kill switch disables counting/exclusion but still records confirmations;
+  - `family` groups generations by volume;
+  - `max_tries = 0` is treated as 1;
+  - idlist round-trip/cap/dedupe.
