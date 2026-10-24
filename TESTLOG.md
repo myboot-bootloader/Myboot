@@ -593,3 +593,23 @@ about half the time: OVMF prints 146 bytes of console escapes, never reaches
 `BdsDxe: loading`, and the run times out with no MyBoot output. With a 3 s gap between runs:
 6/6 OK. This likely explains the earlier unexplained 0/2 ISO run. Suspect: the next QEMU
 starting while the previous one is still being torn down.
+
+## 2026-10-24 — R2: BootAttempt marker v2 (attempt counter + session nonce)
+
+`transaction/src/marker.rs`: the encoding is now `"<confirmed>\t<entry>\t<attempt>\t<session-hex>"`.
+Decode accepts the legacy two-field form (attempt 1, session 0) and rejects empty ids,
+non-numeric attempts, non-hex sessions and extra fields. `arm(vars, id, attempt, session)`
+and `next_attempt(prev, chosen)` count consecutive unconfirmed attempts of the same entry,
+saturating at 255.
+
+Engine: at Stage it arms with `next_attempt(previous marker, chosen)` and a per-boot nonce
+from `arch::x86_64::tsc::read_tsc()`. Nothing reads the counter yet; that's R3/R6.
+
+Tests:
+- v2 round-trip plus malformed inputs;
+- the legacy marker still decodes;
+- **the pre-R7 `bless` rewrite (`"1\t"` + tail after the first tab) keeps attempt and
+  session**;
+- `next_attempt` resets on a different or confirmed entry and saturates.
+
+transaction 11/0. clippy clean.

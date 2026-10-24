@@ -43,6 +43,10 @@ pub fn run() -> Result<core::convert::Infallible, EngineError> {
 
     // (1) persisted state + pending marker
     let pending = marker::read(&vars).ok().flatten();
+    // Kept for the attempt counter at Stage (reconcile consumes `pending`).
+    let previous_marker = pending.clone();
+    // Per-boot nonce for the marker: unique per boot, not secret.
+    let session = arch::x86_64::tsc::read_tsc();
 
     // (2) discover → Boot Graph, per volume so each entry knows which disk it came
     //     from (two disks sharing a loader path stay distinct — multi-disk boot).
@@ -184,7 +188,10 @@ pub fn run() -> Result<core::convert::Infallible, EngineError> {
         }
         if let Ok(transaction::Effect::ChargeAttempt(id)) = tx.stage() {
             persist_tries(&mut vars, &tx, &graph);
-            let _ = marker::arm(&mut vars, &id); // arm BEFORE handoff
+            // arm BEFORE handoff; consecutive unconfirmed attempts of the same
+            // entry count up (marker v2).
+            let attempt = marker::next_attempt(previous_marker.as_ref(), &id);
+            let _ = marker::arm(&mut vars, &id, attempt, session);
         }
         let _ = tx.launch();
 
