@@ -26,6 +26,9 @@ package() {
     "$pkgdir/usr/lib/myboot/myboot.efi"
   # The host-side management CLI
   install -Dm755 host-cli/target/release/myboot "$pkgdir/usr/bin/myboot"
+  # Confirms each boot after boot-complete.target (not enabled by default)
+  install -Dm644 packaging/systemd/myboot-bless.service \
+    "$pkgdir/usr/lib/systemd/system/myboot-bless.service"
   # Licenses + docs
   install -Dm644 LICENSE-MIT    "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
   install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"

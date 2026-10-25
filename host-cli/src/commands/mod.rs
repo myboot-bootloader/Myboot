@@ -4,6 +4,7 @@ pub mod bless;
 pub mod config;
 pub mod boot_order;
 pub mod install;
+pub mod reset_tries;
 pub mod uninstall;
 
 pub type CmdResult = Result<(), Box<dyn std::error::Error>>;
@@ -17,6 +18,8 @@ pub fn print_help() {
     println!("  myboot boot-order          print the firmware BootOrder");
     println!("  myboot bless               mark the current boot as good (confirm)");
     println!("  myboot bless --entry <id>  mark a specific entry as last-good");
+    println!("  myboot bless --force       confirm even without a matching BootSession");
+    println!("  myboot reset-tries         clear the list of exhausted (failed) entries");
     println!("  myboot config show         print the on-disk MyBoot config");
     println!("  myboot config path <file>  validate a config file");
     println!("  myboot help                show this help\n");

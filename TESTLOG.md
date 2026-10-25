@@ -714,3 +714,64 @@ Not done / follow-ups:
 - `health`'s `last_result` (P9) is still never set from a real failure.
 - The scratch fixtures (`hang.efi`, `testos.efi`) are not in the repo. Committing them as
   test fixtures plus a pyboot scenario would make T-W2/T-C1..3 repeatable.
+
+## 2026-10-25 — R7: Linux confirm path (bless fixes, systemd unit, NixOS module) + reset-tries
+
+host-cli (still no dependencies, no `unsafe`):
+- `efivars`: an `EfiVars { root }` type; `MYBOOT_EFIVARS` overrides the root. `write` and
+  the new `delete` run `chattr -i` first; efivarfs creates MyBoot's variables immutable
+  (P5).
+- `bless`:
+  - **Refuses, exit 0, without a volatile `BootSession`** (P7: a boot that bypassed
+    MyBoot).
+  - **Refuses with an error on an entry/nonce mismatch.**
+  - Rewrites **only the flag**, keeping attempt and session.
+  - Leaves an already-confirmed marker alone (no NV write).
+  - `--force` skips the session check; `--entry <id>` is unchanged.
+  - Exit 0 with "nothing to bless" when there is no marker at all (the VM test caught the
+    unit being marked failed in that case).
+- New `myboot reset-tries` deletes `BootExhausted`.
+- 8 tests against a temp efivarfs tree. host-cli tests now run in CI (`ci.yml`) and in
+  `./manage.py test` (`pyboot/build.py`).
+
+OS integration:
+- `packaging/systemd/myboot-bless.service`, installed (not enabled) by the debian, rpm
+  (+ `systemd-rpm-macros`) and AUR PKGBUILD packages. PKGBUILD-bin repackages release
+  assets and has no source tree, so it is unchanged.
+- `nix/module.nix` → `nixosModules.myboot`:
+  - `services.myboot.bless.enable` adds the `myboot-bless` unit (chattr on its PATH);
+  - `bless.checkNoFailures` (default on) adds upstream
+    `systemd-boot-check-no-failures.service` and makes `boot-complete.target` require it.
+    It is NOT enabled on NixOS by default (checked on the dev host, systemd 261);
+  - `panicRebootSecs` (default 10) → `panic=N`.
+- **Bug found by the VM test, fixed in both units:** `WantedBy=multi-user.target` with
+  default dependencies orders multi-user.target AFTER the unit. With the no-failures check
+  (after multi-user.target, before boot-complete.target) that closed an ordering cycle,
+  which systemd broke by deleting the boot-complete.target job. The units now use
+  `DefaultDependencies=no` + `After=local-fs.target boot-complete.target` +
+  `Conflicts/Before=shutdown.target` + `RemainAfterExit=yes`, mirroring systemd's own
+  `systemd-bless-boot.service`.
+
+**NixOS VM test** `checks.x86_64-linux.nixos-bless` (`nix/test-bless.nix`): OVMF, real
+kernel efivarfs, variables created inside the VM's own NVRAM. Passes, 7 subtests:
+1. no ordering cycle; bless runs after boot-complete.target, which requires the no-failures
+   check; "nothing to bless" is not a failed unit;
+2. no BootSession: refused, exit 0, marker untouched; `lsattr` shows the marker
+   `----i---`;
+3. **the OS cannot create the volatile BootSession**: "write error: Invalid argument", as
+   the UEFI spec says (after ExitBootServices only NV+RT variables can be set). Only
+   pre-OS code (MyBoot) can create it, so an OS cannot forge one;
+4. **P5 proven**: a plain write to the immutable marker fails with "Operation not
+   permitted";
+5. `--force` blesses through the immutable file, keeping attempt/session;
+6. `reset-tries` deletes the immutable `BootExhausted`;
+7. `panic=10` is on the kernel command line.
+
+Because of (3), the session-match/mismatch paths cannot be staged from inside an OS. They
+are covered by the host-cli tests. End-to-end (MyBoot sets BootSession, a real Linux
+blesses) still needs a real OS booted through MyBoot: B-2..B-4 on hardware.
+
+Ran:
+- `./manage.py test` (14 suites + host-cli). Pure crates 162/0, host-cli 8/0.
+- fmt/clippy clean. pytest 14/0. smoke 6/6.
+- `nix build .#myboot` OK. VM test passes.

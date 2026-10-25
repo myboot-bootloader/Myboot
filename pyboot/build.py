@@ -33,9 +33,19 @@ def host_tests(host_triple: str) -> None:
         )
         if not res.ok:
             failures.append(crate)
+    # The host CLI is a std binary outside the no_std workspace (bless,
+    # reset-tries and efivars are tested against a temp efivarfs tree).
+    console.section("testing host-cli")
+    res = proc.run(
+        ["cargo", "test", "--manifest-path", str(paths.host_cli_manifest()),
+         "--target", host_triple],
+        cwd=root, check=False,
+    )
+    if not res.ok:
+        failures.append("host-cli")
     if failures:
         raise BuildError(f"host tests failed for: {', '.join(failures)}")
-    console.success(f"all {len(PURE_CRATES)} pure-crate test suites passed")
+    console.success(f"all {len(PURE_CRATES)} pure-crate test suites + host-cli passed")
 
 
 def build_efi(features: Optional[List[str]] = None) -> Path:

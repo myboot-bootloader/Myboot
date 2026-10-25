@@ -149,5 +149,16 @@
           inherit myboot myboot-efi myboot-host myboot-install;
           default = myboot;
         };
-      });
+      })
+    // {
+      # The OS side of the transactional boot: `myboot bless` after
+      # boot-complete.target, systemd's no-failures check, panic=N.
+      nixosModules.myboot = import ./nix/module.nix self;
+      nixosModules.default = self.nixosModules.myboot;
+      # VM test of the module against a real kernel efivarfs (OVMF).
+      checks.x86_64-linux.nixos-bless = import ./nix/test-bless.nix {
+        inherit self;
+        pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      };
+    };
 }
