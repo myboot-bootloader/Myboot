@@ -775,3 +775,21 @@ Ran:
 - `./manage.py test` (14 suites + host-cli). Pure crates 162/0, host-cli 8/0.
 - fmt/clippy clean. pytest 14/0. smoke 6/6.
 - `nix build .#myboot` OK. VM test passes.
+
+## 2026-10-25 — R9: documentation and status
+
+- `INSTALL_GUIDE.md`: a new "Confirming boots" section. It covers the NixOS module, the
+  generic systemd unit plus enabling the no-failures check, Windows being uncounted, the
+  escape hatches, the watchdog, and the failure cases not covered.
+- `docs/design/windows-confirm-agent.md`: R8 as a design, marked UNPROVEN. It is blocked
+  on a CLAUDE.md §0.7 decision (`unsafe` FFI in host-cli) and on an installed Windows
+  (tests W-1..W-3).
+- `spec/tla/README.md`: how the spec relates to `reconcile`, and the fairness caveat
+  (`WF_vars(DetectFailure)` holds only as far as the liveness layers reach). **Finding:**
+  the spec is not model-checkable as committed. SANY gives "Unknown operator: `Select'"
+  (line 9 uses it before its definition). After moving that line, TLC stops at the
+  unbounded `CHOOSE` for `NoEntry`. Left for a separate, TLC-verified change.
+- `IMPLEMENTATION_STATUS.md` and CLAUDE.md §1: status updated (proven in QEMU / NixOS VM;
+  unproven on hardware and Windows).
+- `docs/proposals/03` (guide §8) does not exist in this tree, so there was nothing to
+  correct.

@@ -204,6 +204,39 @@ To remove the entry: `bcdedit /enum firmware` to find MyBoot's GUID, then
 
 ---
 
+## Confirming boots (automatic rollback)
+
+MyBoot marks every boot attempt before it hands off. If the OS never confirms
+("blesses") the attempt, MyBoot counts it as failed. After `max_tries` consecutive
+unconfirmed attempts (`[transaction]` in `config.toml`), it stops auto-selecting that
+entry and boots the next healthy one, preferring the last confirmed-good entry.
+Counting only starts for an OS once it has confirmed at least once, so an OS without
+the confirm agent is never locked out.
+
+- **NixOS:** import the flake's module and enable it:
+  ```nix
+  imports = [ myboot.nixosModules.myboot ];
+  services.myboot.bless.enable = true;   # also adds panic=10 and systemd's no-failures check
+  ```
+- **Other systemd distros:** the packages install `myboot-bless.service`, which runs
+  `myboot bless` after `boot-complete.target`:
+  ```sh
+  sudo systemctl enable myboot-bless.service
+  sudo systemctl enable systemd-boot-check-no-failures.service   # don't confirm if a unit failed
+  ```
+  Add `panic=10` to the kernel command line so a kernel panic reboots into MyBoot.
+- **Windows:** no confirm agent yet. Windows entries are never counted, so they are never
+  locked out.
+- **Escape hatches:** `myboot reset-tries` clears the list of exhausted entries.
+  `[transaction] confirm = false` turns counting off. Picking an entry by hand in the menu
+  always boots it.
+- **Hang protection:** MyBoot gives the chosen loader `[transaction] watchdog_secs`
+  (default 300) before the firmware resets a hang. That covers hangs before the OS takes
+  over; after that, `panic=N` and systemd's hardware watchdog (`RuntimeWatchdogSec`, on
+  machines with a watchdog device) take over.
+- **Not covered:** a kernel that freezes without panicking before userspace starts, and a
+  Windows hang without a bugcheck.
+
 ## Recovering if a boot ever fails
 
 - **MyBoot starts but nothing boots** → it never dead-ends; it falls through to the
