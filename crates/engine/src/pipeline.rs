@@ -234,12 +234,29 @@ fn reconcile_previous_boot<V: VarStore>(
 fn load_config<F: FileStore>(fs: &F) -> Option<config::Config> {
     let bytes = fs.read("\\EFI\\MyBoot\\config.toml").ok()?;
     let text = core::str::from_utf8(&bytes).ok()?;
-    config::Config::parse(text).ok()
+    match config::Config::parse(text) {
+        Ok(cfg) => {
+            log::info!(
+                "myboot: config loaded (default='{}' timeout={}s max_tries={})",
+                cfg.default,
+                cfg.timeout_secs,
+                cfg.max_tries
+            );
+            Some(cfg)
+        }
+        Err(e) => {
+            log::warn!("myboot: config.toml ignored, using defaults: {:?}", e);
+            None
+        }
+    }
 }
 
 fn build_history<V: VarStore>(vars: &V, cfg: &Option<config::Config>) -> policy::History {
     policy::History {
-        configured_default: cfg.as_ref().map(|c| EntryId::from_raw(c.default.clone())),
+        configured_default: cfg
+            .as_ref()
+            .and_then(|c| c.preferred_entry())
+            .map(EntryId::from_raw),
         last_good: persistence::nvram::read_last_good(vars).ok().flatten(),
         one_shot: None, // one-shot handling is a host-CLI/marker concern
     }

@@ -130,6 +130,12 @@ Full details and numbers are in `TESTLOG.md`.
   - A7 (narrowing controller connect) and A8 (BootOrder-only variable scan) were skipped
     by decision.
 
+## Config loading (2026-12-25)
+
+Every config our installers write is now accepted and takes effect; before, all were
+silently rejected and defaults used. Host tests: **141**, 0 failures. Smoke: 6/6. **Not
+done:** short ids such as `windows:default` do not select an entry. See `TESTLOG.md`.
+
 ## Real-OS chainload testing
 
 **ISO test PROVEN on QEMU/OVMF (2026-10-24).** Under MyBoot, the Ubuntu 26.04.1 server ISO

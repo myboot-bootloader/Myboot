@@ -55,6 +55,9 @@ Architecture is hexagonal: a pure `no_std` core (`graph`, `policy`, `health`,
 adapter; `crates/arch` holds the assembly handoff. Resolved dependency: **uefi
 0.33.0** (uefi-raw 0.9.0, uefi-macros 0.17.0). Target: `x86_64-unknown-uefi`.
 
+To locate code, read `CODE_INDEX.md` first and open only the files you need (regenerate
+with `python3 tools/code_index.py` after adding files or public symbols).
+
 Read `MyBoot_How_It_Works.md` and `IMPLEMENTATION_STATUS.md` before starting.
 The current, ordered work is in **`TASKS.md`** — start there.
 
