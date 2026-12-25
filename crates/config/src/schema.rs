@@ -1,7 +1,7 @@
 //! schema — the typed configuration model + validation (report §3.8).
 //! Built from the TOML document; the single source of truth for desired state.
 extern crate alloc;
-use crate::toml::{self, Document};
+use crate::toml::{self, Document, Value};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -58,7 +58,24 @@ pub enum ConfigError {
     UnknownDefault(String),
 }
 
+/// `default` value meaning "no preference": policy picks the healthiest entry.
+const AUTO_DEFAULT: &str = "auto";
+
+/// A setting from its `[section]`, else from the root table, where the installers
+/// write it. The section wins if both are present.
+fn section_or_root<'a>(doc: &'a Document, section: &'a str, key: &str) -> Option<&'a Value> {
+    doc.tables_named(section)
+        .next()
+        .and_then(|t| t.get(key))
+        .or_else(|| doc.root_get(key))
+}
+
 impl Config {
+    /// The entry id the user configured, or `None` when left to policy (`"auto"`).
+    pub fn preferred_entry(&self) -> Option<&str> {
+        (self.default != AUTO_DEFAULT).then_some(self.default.as_str())
+    }
+
     /// Parse and validate the config from raw ESP bytes.
     pub fn parse(input: &str) -> Result<Config, ConfigError> {
         let doc = toml::parse(input).map_err(|e| ConfigError::Parse {
@@ -75,9 +92,13 @@ impl Config {
             .ok_or(ConfigError::Missing("default"))?
             .to_string();
 
-        let timeout_secs = match doc.root_get("timeout") {
-            Some(v) => u16::try_from(v.as_int().ok_or(ConfigError::Invalid("timeout"))?)
-                .map_err(|_| ConfigError::Invalid("timeout"))?,
+        // `timeout` is the older spelling; hand-written configs may still use it.
+        let timeout_secs = match doc
+            .root_get("timeout_secs")
+            .or_else(|| doc.root_get("timeout"))
+        {
+            Some(v) => u16::try_from(v.as_int().ok_or(ConfigError::Invalid("timeout_secs"))?)
+                .map_err(|_| ConfigError::Invalid("timeout_secs"))?,
             None => 5,
         };
 
@@ -87,12 +108,10 @@ impl Config {
             Some(_) => return Err(ConfigError::Invalid("policy")),
         };
 
-        let tx = doc.tables_named("transaction").next();
-        let confirm = tx
-            .and_then(|t| t.get("confirm"))
+        let confirm = section_or_root(doc, "transaction", "confirm")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        let max_tries = match tx.and_then(|t| t.get("max_tries")) {
+        let max_tries = match section_or_root(doc, "transaction", "max_tries") {
             Some(v) => u8::try_from(v.as_int().ok_or(ConfigError::Invalid("max_tries"))?)
                 .map_err(|_| ConfigError::Invalid("max_tries"))?,
             None => 2,
@@ -101,12 +120,7 @@ impl Config {
             return Err(ConfigError::Invalid("max_tries"));
         }
 
-        let rollback = match doc
-            .tables_named("recovery")
-            .next()
-            .and_then(|t| t.get("rollback"))
-            .and_then(|v| v.as_str())
-        {
+        let rollback = match section_or_root(doc, "recovery", "rollback").and_then(|v| v.as_str()) {
             None | Some("last-good") => RollbackKind::LastGood,
             Some("fallback") => RollbackKind::Fallback,
             Some("none") => RollbackKind::None,
@@ -141,9 +155,10 @@ impl Config {
             });
         }
 
-        // `default` must resolve to a declared entry OR a well-known dynamic id
-        // (e.g. "nixos.current" is resolved at discovery time, not declared here).
-        let is_dynamic = default.contains('.');
+        // `default` must resolve to a declared entry OR to something only known at
+        // discovery time: "auto", a graph `EntryId` (always "<kind>:<role>…"), or a
+        // dotted dynamic id such as "nixos.current".
+        let is_dynamic = default == AUTO_DEFAULT || default.contains([':', '.']);
         if !is_dynamic && !entries.iter().any(|e| e.id == default) {
             return Err(ConfigError::UnknownDefault(default));
         }
@@ -166,7 +181,7 @@ mod tests {
 
     const SAMPLE: &str = r#"
         default = "windows"
-        timeout = 5
+        timeout_secs = 5
         policy  = "last-good-then-default"
 
         [transaction]
@@ -198,6 +213,91 @@ mod tests {
         );
     }
 
+    /// Every config template embedded in `source`: from its `default = ` line to
+    /// the first line that is not `key = value`.
+    fn templates(source: &str) -> Vec<String> {
+        let source = source.replace("\\\"", "\"");
+        let mut out = Vec::new();
+        let mut lines = source.lines().peekable();
+        while let Some(line) = lines.next() {
+            if !line.starts_with("default = ") {
+                continue;
+            }
+            let mut text = String::from(line);
+            while let Some(l) = lines.next_if(|l| l.contains(" = ")) {
+                text.push('\n');
+                text.push_str(l);
+            }
+            out.push(text);
+        }
+        out
+    }
+
+    #[test]
+    fn every_shipped_template_parses_and_takes_effect() {
+        let shipped: [(&str, &str, &[u16]); 6] = [
+            ("install.sh", include_str!("../../../install.sh"), &[5]),
+            ("install.ps1", include_str!("../../../install.ps1"), &[5]),
+            (
+                "pyboot/install.py",
+                include_str!("../../../pyboot/install.py"),
+                &[5],
+            ),
+            (
+                "pyboot/esp.py",
+                include_str!("../../../pyboot/esp.py"),
+                &[8, 20],
+            ),
+            (
+                "host-cli",
+                include_str!("../../../host-cli/src/commands/install.rs"),
+                &[5],
+            ),
+            ("xtask", include_str!("../../../xtask/src/main.rs"), &[5]),
+        ];
+        for (name, source, timeouts) in shipped {
+            let found = templates(source);
+            assert_eq!(found.len(), timeouts.len(), "{name}");
+            for (text, timeout) in found.iter().zip(timeouts) {
+                let c = Config::parse(text).unwrap_or_else(|e| panic!("{name}: {e:?}\n{text}"));
+                assert_eq!(c.timeout_secs, *timeout, "{name}");
+                assert_eq!(c.max_tries, 3, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_timeout_key_still_works_and_new_key_wins() {
+        let c = Config::parse("default = \"auto\"\ntimeout = 20\n").unwrap();
+        assert_eq!(c.timeout_secs, 20);
+        let c = Config::parse("default = \"auto\"\ntimeout = 20\ntimeout_secs = 7\n").unwrap();
+        assert_eq!(c.timeout_secs, 7);
+    }
+
+    #[test]
+    fn root_settings_are_honoured_and_sections_win() {
+        let root = "default = \"auto\"\nconfirm = false\nmax_tries = 4\nrollback = \"none\"\n";
+        let c = Config::parse(root).unwrap();
+        assert!(!c.confirm);
+        assert_eq!(c.max_tries, 4);
+        assert_eq!(c.rollback, RollbackKind::None);
+
+        let both = String::from(root)
+            + "[transaction]\nconfirm = true\nmax_tries = 1\n[recovery]\nrollback = \"fallback\"\n";
+        let c = Config::parse(&both).unwrap();
+        assert!(c.confirm);
+        assert_eq!(c.max_tries, 1);
+        assert_eq!(c.rollback, RollbackKind::Fallback);
+    }
+
+    #[test]
+    fn auto_is_no_preference_but_an_entry_id_is() {
+        let auto = Config::parse("default = \"auto\"\n").unwrap();
+        assert_eq!(auto.preferred_entry(), None);
+        let id = Config::parse("default = \"windows:default\"\n").unwrap();
+        assert_eq!(id.preferred_entry(), Some("windows:default"));
+    }
+
     #[test]
     fn dynamic_default_is_allowed_without_declared_entry() {
         let c = Config::parse("default = \"nixos.current\"\n").unwrap();
@@ -207,12 +307,12 @@ mod tests {
     #[test]
     fn rejects_missing_default_bad_values_and_duplicates() {
         assert_eq!(
-            Config::parse("timeout = 5\n").unwrap_err(),
+            Config::parse("timeout_secs = 5\n").unwrap_err(),
             ConfigError::Missing("default")
         );
         assert_eq!(
-            Config::parse("default=\"x\"\ntimeout = -1\n").unwrap_err(),
-            ConfigError::Invalid("timeout")
+            Config::parse("default=\"x\"\ntimeout_secs = -1\n").unwrap_err(),
+            ConfigError::Invalid("timeout_secs")
         );
         let dup = "default=\"a\"\n[[entry]]\nid=\"a\"\n[[entry]]\nid=\"a\"\n";
         assert_eq!(
