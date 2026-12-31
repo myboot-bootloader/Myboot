@@ -37,7 +37,7 @@ These need no external maintainer's approval.
 
 - **GitHub Releases** — already the install source. Keep assets + checksums current.
 - **A one-line web installer** — `curl -fsSL https://…/install.sh | sudo sh` on
-  Linux, `irm https://…/install.ps1 | iex` on Windows (self-elevates instead of
+  Linux, `powershell -c "irm https://…/install.ps1 | iex"` on Windows (self-elevates instead of
   `sudo`) — that downloads the release `myboot.efi` and runs the install (rustup's
   model). Host both from the repo.
 - **Nix flake output** — you already have a flake; expose `packages.myboot` and an
