@@ -525,3 +525,271 @@ Notes, not changed:
   `file` ("PE32+ executable (EFI application)"), but `file` 5.48 prints
   "PE32+ executable for EFI (application)", so that step will break when the runner's
   `file` is upgraded.
+
+## 2026-10-24 — Challenge 5 (transactional rollback): verification + decisions (branch feat/challenge-5)
+
+The implementation guide for the challenge was written against `085c650`. Each finding was
+re-checked on this tree before any code changed:
+- **P1** confirmed: `load_tries`/`persist_tries` are no-ops.
+- **P2** confirmed: an unconfirmed marker is ignored.
+- **P3** confirmed: `detect_failure`/`confirm_success`/`resolve` have no callers outside
+  `transaction`.
+- **P4** confirmed by parsing the exact installer text with `Config::parse`:
+  - `install.sh` gives `Err(UnknownDefault("auto"))`;
+  - `myboot install` gives `Err(UnknownDefault("nixos:gen-current"))`;
+  - `install.ps1` (missed by the guide) writes the same text as install.sh;
+  - `pyboot/esp.py` configs were rejected too.
+- **P5** confirmed read-only on the dev host: `lsattr` shows `----i---` on a non-standard
+  efivarfs variable and nothing on `BootOrder`.
+- **P8 reproduced** (T-W1). Smoke ESP: the countdown was cancelled with a key and the menu
+  left idle for 7 min. The machine reset: serial shows a second `myboot: scanning` with no
+  handoff before it. OVMF's 5-minute boot-option watchdog fires under MyBoot's idle menu.
+- **P9** confirmed: `last_result` is only set in a test.
+- `docs/proposals/03` does not exist in this tree, so the guide's §8 correction has no
+  target here.
+
+Reviewer decisions:
+- Scope R1–R7 + R9. R8 (Windows agent) stays a design, UNPROVEN, pending a CLAUDE.md §0.7
+  decision on `unsafe` FFI in host-cli.
+- D2: count only families that have confirmed once (`BlessSeen`), with
+  `[transaction] confirm` as the kill switch; OFF when the config is missing or rejected.
+- Track the lockfiles.
+- D3 `trial-then-last-good` deferred.
+- D4 watchdog 300 s, D5 `chattr`, D6 leave the system up, D7 defer the hardware watchdog.
+  These follow the guide's recommendations.
+
+## 2026-10-24 — C0: track Cargo.lock; flake packages build
+
+`nix build .#myboot-host` failed: the flake only sees git-tracked files, and Cargo.lock was
+ignored. Now the workspace, host-cli and xtask lockfiles are committed. The lockfile also
+pins uefi 0.33.0 / uefi-raw 0.9.0 / uefi-macros 0.17.0.
+
+`.#myboot-efi` then failed to link: cargo-auditable's ELF `myboot_audit_data.o` was
+rejected by rust-lld's PE linker. Fixed with `auditable = false` for that package.
+`.#myboot-host`, `.#myboot-efi` (PE32+ EFI app) and `.#myboot` all build.
+
+## 2026-10-24 — R1: installed config.toml now loads
+
+- All writers now emit the schema MyBoot parses: `timeout`, `[transaction] confirm/max_tries`,
+  `[recovery] rollback`, `default = "auto"`. The writers are `install.sh`, `install.ps1`,
+  `myboot install` (text moved to `host-cli/src/default_config.toml`, `include_str!`) and
+  `pyboot/esp.py`.
+- `config::schema` accepts `"auto"` and has `Config::pinned_default()` (None for auto).
+  `pipeline::build_history` uses it, so "auto" no longer looks up an entry named `auto`.
+  `load_config` now logs `config loaded (…)` or `config.toml rejected (…); using defaults`.
+- Test `every_installer_writes_a_config_the_firmware_parser_accepts` parses the EXACT text
+  from all three installers (include_str!; blocks cut out of install.sh/.ps1). It fails
+  against the old install.sh.
+- Existing installs keep their old (rejected) config until it is removed or edited.
+  install.sh/.ps1/`myboot install` never overwrite one. This needs a release note.
+
+Ran:
+- Host 139/0. pytest 14/0. fmt and clippy clean. host-cli builds. smoke 6/6.
+- QEMU serial: `myboot: config loaded (timeout=8 max_tries=3 confirm=true)`. Before R1 the
+  smoke config was rejected silently.
+
+Harness flake found, not fixed (outside this challenge). Back-to-back `qemu.run` calls stall
+about half the time: OVMF prints 146 bytes of console escapes, never reaches
+`BdsDxe: loading`, and the run times out with no MyBoot output. With a 3 s gap between runs:
+6/6 OK. This likely explains the earlier unexplained 0/2 ISO run. Suspect: the next QEMU
+starting while the previous one is still being torn down.
+
+## 2026-10-24 — R2: BootAttempt marker v2 (attempt counter + session nonce)
+
+`transaction/src/marker.rs`: the encoding is now `"<confirmed>\t<entry>\t<attempt>\t<session-hex>"`.
+Decode accepts the legacy two-field form (attempt 1, session 0) and rejects empty ids,
+non-numeric attempts, non-hex sessions and extra fields. `arm(vars, id, attempt, session)`
+and `next_attempt(prev, chosen)` count consecutive unconfirmed attempts of the same entry,
+saturating at 255.
+
+Engine: at Stage it arms with `next_attempt(previous marker, chosen)` and a per-boot nonce
+from `arch::x86_64::tsc::read_tsc()`. Nothing reads the counter yet; that's R3/R6.
+
+Tests:
+- v2 round-trip plus malformed inputs;
+- the legacy marker still decodes;
+- **the pre-R7 `bless` rewrite (`"1\t"` + tail after the first tab) keeps attempt and
+  session**;
+- `next_attempt` resets on a different or confirmed entry and saturates.
+
+transaction 11/0. clippy clean.
+
+## 2026-10-24 — R3: transaction::idlist + transaction::reconcile (pure)
+
+- `idlist`: one-variable, newline-separated list capped at 16 items (oldest evicted).
+  Decode is total.
+- `reconcile(persisted, max_tries, counting) -> Reconciled { last_good, exhausted,
+  tries_left, writes }`.
+  - A confirmed marker records last-good (only if it changed), un-exhausts the entry, and
+    learns its family `<kind>@<volume>` into BlessSeen (only if new).
+  - An unconfirmed marker counts down only if `counting` and its family is in BlessSeen;
+    at 0 it is added to BootExhausted, once.
+  - `writes` holds only real changes, so the steady state writes nothing.
+- Deviation from the guide: with the kill switch (`counting = false`),
+  `Reconciled::exhausted` is EMPTY and the stored list is left untouched. In the guide's
+  version, R5's policy would have kept excluding previously exhausted entries even with
+  `confirm = false`.
+- Tests (11 new; transaction 22/0):
+  - countdown with exhaustion written once and idempotent re-read;
+  - confirmation (last-good + un-exhaust + learn family);
+  - no rewrite of an unchanged last-good;
+  - a never-confirmed family (Windows) is never exhausted;
+  - the kill switch disables counting/exclusion but still records confirmations;
+  - `family` groups generations by volume;
+  - `max_tries = 0` is treated as 1;
+  - idlist round-trip/cap/dedupe.
+
+## 2026-10-24 — R4: UEFI watchdog (one commit with R5/R6; see below)
+
+- `platform/src/watchdog.rs` (new): `disarm()` and `arm(secs)` over uefi 0.33
+  `boot::set_watchdog_timer(usize, u64, Option<&mut [u16]>)`. Code 0x10000 (≤0xFFFF is
+  reserved for firmware).
+- Engine: disarm first thing in `run()`; `arm(watchdog_secs)` right before `launch`;
+  disarm again if a handoff returns. Config `[transaction] watchdog_secs`, default 300
+  (`DEFAULT_WATCHDOG_SECS`), 0 = don't arm. Parsed and tested in `config`.
+- **T-W1 after R4:** 7 min idle at the menu, ONE `myboot: scanning`, no reset. Before R4 it
+  reset; see the verification entry.
+- **T-W2:** scratch EFI app that spins forever as the default loader, `watchdog_secs = 20`.
+  Handoff at +8 s, back in MyBoot at +29 s (20 s + firmware), repeating. Without counting
+  (that loader's family had never confirmed) the hang is retried forever. This is the D2
+  trade-off, by design.
+
+## 2026-10-24 — R5 + R6: policy honours exhaustion; engine wires reconcile end to end
+
+- **R5** `policy`: `History::exhausted`. One-shot, preferred and healthiest picks skip
+  exhausted entries. `decide()` returns None when everything is exhausted. 3 tests (8/0).
+- **R6 ports:** `VarStore::set_volatile`.
+  - The UEFI adapter uses BS|RT without NV.
+  - The mock keeps volatile names separately, with `reset()` and `nv_writes()`.
+  - 1 test.
+- **R6 `transaction::persisted`** (new, pure; placed in transaction, not engine, so it can
+  be host-tested): `read`, `apply` (returns failures), `publish_session` (volatile
+  `BootSession = "<entry>\t<session-hex>"`). Boot-cycle simulation tests with the mock:
+  - **one NV write per ordinary confirmed boot**; the first confirmation writes 3, once;
+  - exhaustion after max_tries;
+  - the session is volatile;
+  - corrupt state reads as absent.
+- **R6 engine:**
+  - `load_config` moved before stage 1; counting = `cfg.confirm`, false without a valid
+    config.
+  - read → `reconcile` → `apply` (failures logged), with a log line
+    `reconcile marker=… exhausted=N counting=… writes=M`.
+  - `build_history` takes last_good and exhausted from reconcile.
+  - `present()` returns `Choice { id, cmdline, manual }`. There is no countdown when
+    policy has no automatic choice. Headless with nothing auto-selectable: warns and
+    retries the first bootable entry afresh, so it never dead-ends.
+  - The candidate loop seeds tries from reconcile; a manual pick drops its seed (fresh
+    attempt). It arms the marker with `next_attempt` and publishes BootSession.
+  - Deleted: the no-op `load_tries`/`persist_tries` and `reconcile_previous_boot` (with its
+    false comment). `marker::clear` is no longer called; the marker is simply overwritten.
+
+QEMU, using a scratch "OS" fixture `testos.efi` (outside the repo). It reads BootSession;
+on its first run per entry it blesses by flipping only the marker flag, later runs reset
+without blessing; a `TESTOS_NEVER_BLESS` build never blesses.
+- **T-C1 (KVM)** passes. Windows → testos:
+  - boot 1 blessed; boot 2 reconcile writes=2 (LastGood + BlessSeen);
+  - boots 3–4 counted as attempts 2–3;
+  - boot 5 `exhausted=1 writes=1` → handoff to Ubuntu (UEFI shell banner).
+- **T-C2 (KVM)** passes. Never-blessing testos: attempts 1→4 unconfirmed, every reconcile
+  `exhausted=0 writes=0`. Never exhausted.
+- **T-C3 (TCG)** passes. Both entries are testos:
+  - Windows exhausted, then Linux blessed once, then exhausted (`exhausted=2 writes=1`);
+  - **no handoff for 12 s** and the screenshot shows the menu WITHOUT the auto-boot
+    countdown;
+  - Enter → `armed 'windows' attempt=1` (manual fresh attempt), which stays exhausted
+    afterwards because it never confirmed.
+
+Ran: host **162/0**, fmt/clippy clean, host-cli builds, smoke 6/6.
+
+Environment flake, characterised and NOT caused by MyBoot. Under KVM, OVMF intermittently
+stalls: at process start, or after a reset. It prints only console escapes and never
+reaches the boot option. A control with no MyBoot (the fixture as BOOTX64, resetting in a
+loop) stalls too: on its first attempt, and again after 31 resets. Things ruled out: OVMF
+variable store fill (about 22 KB used; deleted records are mostly OVMF's
+ConOut/ConIn/ErrOut) and vvfat (a raw FAT image stalls too). Under TCG: no stalls across
+the 10-boot T-C3 run. Multi-reboot QEMU tests should use TCG or retries.
+
+Not done / follow-ups:
+- The menu does not mark exhausted entries; they still read "healthy".
+- `health`'s `last_result` (P9) is still never set from a real failure.
+- The scratch fixtures (`hang.efi`, `testos.efi`) are not in the repo. Committing them as
+  test fixtures plus a pyboot scenario would make T-W2/T-C1..3 repeatable.
+
+## 2026-10-25 — R7: Linux confirm path (bless fixes, systemd unit, NixOS module) + reset-tries
+
+host-cli (still no dependencies, no `unsafe`):
+- `efivars`: an `EfiVars { root }` type; `MYBOOT_EFIVARS` overrides the root. `write` and
+  the new `delete` run `chattr -i` first; efivarfs creates MyBoot's variables immutable
+  (P5).
+- `bless`:
+  - **Refuses, exit 0, without a volatile `BootSession`** (P7: a boot that bypassed
+    MyBoot).
+  - **Refuses with an error on an entry/nonce mismatch.**
+  - Rewrites **only the flag**, keeping attempt and session.
+  - Leaves an already-confirmed marker alone (no NV write).
+  - `--force` skips the session check; `--entry <id>` is unchanged.
+  - Exit 0 with "nothing to bless" when there is no marker at all (the VM test caught the
+    unit being marked failed in that case).
+- New `myboot reset-tries` deletes `BootExhausted`.
+- 8 tests against a temp efivarfs tree. host-cli tests now run in CI (`ci.yml`) and in
+  `./manage.py test` (`pyboot/build.py`).
+
+OS integration:
+- `packaging/systemd/myboot-bless.service`, installed (not enabled) by the debian, rpm
+  (+ `systemd-rpm-macros`) and AUR PKGBUILD packages. PKGBUILD-bin repackages release
+  assets and has no source tree, so it is unchanged.
+- `nix/module.nix` → `nixosModules.myboot`:
+  - `services.myboot.bless.enable` adds the `myboot-bless` unit (chattr on its PATH);
+  - `bless.checkNoFailures` (default on) adds upstream
+    `systemd-boot-check-no-failures.service` and makes `boot-complete.target` require it.
+    It is NOT enabled on NixOS by default (checked on the dev host, systemd 261);
+  - `panicRebootSecs` (default 10) → `panic=N`.
+- **Bug found by the VM test, fixed in both units:** `WantedBy=multi-user.target` with
+  default dependencies orders multi-user.target AFTER the unit. With the no-failures check
+  (after multi-user.target, before boot-complete.target) that closed an ordering cycle,
+  which systemd broke by deleting the boot-complete.target job. The units now use
+  `DefaultDependencies=no` + `After=local-fs.target boot-complete.target` +
+  `Conflicts/Before=shutdown.target` + `RemainAfterExit=yes`, mirroring systemd's own
+  `systemd-bless-boot.service`.
+
+**NixOS VM test** `checks.x86_64-linux.nixos-bless` (`nix/test-bless.nix`): OVMF, real
+kernel efivarfs, variables created inside the VM's own NVRAM. Passes, 7 subtests:
+1. no ordering cycle; bless runs after boot-complete.target, which requires the no-failures
+   check; "nothing to bless" is not a failed unit;
+2. no BootSession: refused, exit 0, marker untouched; `lsattr` shows the marker
+   `----i---`;
+3. **the OS cannot create the volatile BootSession**: "write error: Invalid argument", as
+   the UEFI spec says (after ExitBootServices only NV+RT variables can be set). Only
+   pre-OS code (MyBoot) can create it, so an OS cannot forge one;
+4. **P5 proven**: a plain write to the immutable marker fails with "Operation not
+   permitted";
+5. `--force` blesses through the immutable file, keeping attempt/session;
+6. `reset-tries` deletes the immutable `BootExhausted`;
+7. `panic=10` is on the kernel command line.
+
+Because of (3), the session-match/mismatch paths cannot be staged from inside an OS. They
+are covered by the host-cli tests. End-to-end (MyBoot sets BootSession, a real Linux
+blesses) still needs a real OS booted through MyBoot: B-2..B-4 on hardware.
+
+Ran:
+- `./manage.py test` (14 suites + host-cli). Pure crates 162/0, host-cli 8/0.
+- fmt/clippy clean. pytest 14/0. smoke 6/6.
+- `nix build .#myboot` OK. VM test passes.
+
+## 2026-10-25 — R9: documentation and status
+
+- `INSTALL_GUIDE.md`: a new "Confirming boots" section. It covers the NixOS module, the
+  generic systemd unit plus enabling the no-failures check, Windows being uncounted, the
+  escape hatches, the watchdog, and the failure cases not covered.
+- `docs/design/windows-confirm-agent.md`: R8 as a design, marked UNPROVEN. It is blocked
+  on a CLAUDE.md §0.7 decision (`unsafe` FFI in host-cli) and on an installed Windows
+  (tests W-1..W-3).
+- `spec/tla/README.md`: how the spec relates to `reconcile`, and the fairness caveat
+  (`WF_vars(DetectFailure)` holds only as far as the liveness layers reach). **Finding:**
+  the spec is not model-checkable as committed. SANY gives "Unknown operator: `Select'"
+  (line 9 uses it before its definition). After moving that line, TLC stops at the
+  unbounded `CHOOSE` for `NoEntry`. Left for a separate, TLC-verified change.
+- `IMPLEMENTATION_STATUS.md` and CLAUDE.md §1: status updated (proven in QEMU / NixOS VM;
+  unproven on hardware and Windows).
+- `docs/proposals/03` (guide §8) does not exist in this tree, so there was nothing to
+  correct.

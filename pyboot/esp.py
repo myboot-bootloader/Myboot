@@ -14,12 +14,18 @@ from typing import Optional
 
 from . import console, paths
 
+# Must be valid for MyBoot's own parser (crates/config/src/schema.rs); a
+# rejected config silently falls back to built-in defaults.
 _CONFIG = """\
-default = "windows:default"
-timeout_secs = 8
+default = "auto"
+timeout = 8
 policy = "last-good-then-default"
+
+[transaction]
 confirm = true
 max_tries = 3
+
+[recovery]
 rollback = "last-good"
 """
 
@@ -28,10 +34,14 @@ rollback = "last-good"
 # pick the ISO.
 _CONFIG_MINIMAL = """\
 default = "auto"
-timeout_secs = 20
+timeout = 20
 policy = "last-good-then-default"
+
+[transaction]
 confirm = true
 max_tries = 3
+
+[recovery]
 rollback = "last-good"
 """
 

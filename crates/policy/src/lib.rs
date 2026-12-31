@@ -117,4 +117,52 @@ mod tests {
         let b = decide(&g, &History::default(), Strategy::LastGoodThenDefault);
         assert_eq!(a, b);
     }
+
+    #[test]
+    fn exhausted_last_good_is_skipped_for_the_next_healthiest() {
+        let g = graph_with(alloc::vec![
+            entry(128, Health::Healthy),
+            entry(127, Health::Healthy)
+        ]);
+        let h = History {
+            last_good: Some(id(128)),
+            exhausted: alloc::vec![id(128)],
+            ..Default::default()
+        };
+        let d = decide(&g, &h, Strategy::LastGoodThenDefault).unwrap();
+        assert_eq!(d.chosen, id(127));
+        assert!(matches!(d.reason, Reason::FellBackToHealthiest { .. }));
+    }
+
+    #[test]
+    fn exhausted_one_shot_is_not_auto_chosen() {
+        let g = graph_with(alloc::vec![
+            entry(128, Health::Healthy),
+            entry(127, Health::Healthy)
+        ]);
+        let h = History {
+            one_shot: Some(id(127)),
+            exhausted: alloc::vec![id(127)],
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(&g, &h, Strategy::LastGoodThenDefault)
+                .unwrap()
+                .chosen,
+            id(128)
+        );
+    }
+
+    #[test]
+    fn all_exhausted_means_no_automatic_choice() {
+        let g = graph_with(alloc::vec![
+            entry(128, Health::Healthy),
+            entry(127, Health::Healthy)
+        ]);
+        let h = History {
+            exhausted: alloc::vec![id(128), id(127)],
+            ..Default::default()
+        };
+        assert_eq!(decide(&g, &h, Strategy::LastGoodThenDefault), None);
+    }
 }

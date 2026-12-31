@@ -29,14 +29,16 @@
         };
 
         # --- the UEFI loader (bin/myboot, built from the workspace root) ---
-        # NOTE: this repo gitignores Cargo.lock. Run `cargo generate-lockfile` at
-        # the repo root once, and commit it (or drop it from .gitignore), before
-        # `nix build` will see ./Cargo.lock.
+        # Builds from the committed ./Cargo.lock (flakes only see git-tracked files).
         myboot-efi = rustPlatform.buildRustPackage {
           pname = "myboot-efi";
           version = "0.1.0";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          # cargo-auditable injects an ELF object and a GNU `-Wl,-u` flag into the
+          # link; the UEFI target links a PE image with `rust-lld -flavor link`,
+          # which rejects both ("myboot_audit_data.o: unknown file type").
+          auditable = false;
 
           # Only the UEFI binary + its path deps (engine, platform), not the whole
           # workspace — and no_std/cross means the normal test harness can't run
@@ -59,7 +61,7 @@
 
         # --- the host-side CLI (host-cli/, deliberately excluded from the
         # no_std workspace — see the root Cargo.toml's `exclude`) ---
-        # Same Cargo.lock caveat: `cd host-cli && cargo generate-lockfile` once.
+        # Builds from the committed ./host-cli/Cargo.lock.
         myboot-host = rustPlatform.buildRustPackage {
           pname = "myboot-host";
           version = "0.1.0";
@@ -147,5 +149,16 @@
           inherit myboot myboot-efi myboot-host myboot-install;
           default = myboot;
         };
-      });
+      })
+    // {
+      # The OS side of the transactional boot: `myboot bless` after
+      # boot-complete.target, systemd's no-failures check, panic=N.
+      nixosModules.myboot = import ./nix/module.nix self;
+      nixosModules.default = self.nixosModules.myboot;
+      # VM test of the module against a real kernel efivarfs (OVMF).
+      checks.x86_64-linux.nixos-bless = import ./nix/test-bless.nix {
+        inherit self;
+        pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      };
+    };
 }

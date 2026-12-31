@@ -25,6 +25,10 @@ pub struct History {
     pub last_good: Option<EntryId>,
     /// Entries the user asked to try once (one-shot), highest priority.
     pub one_shot: Option<EntryId>,
+    /// Entries whose consecutive unconfirmed attempts reached max_tries
+    /// (`transaction::reconcile`). Never chosen automatically; still in the menu,
+    /// where the user may pick one by hand.
+    pub exhausted: alloc::vec::Vec<EntryId>,
 }
 
 /// A decision plus the human-readable justification (report §2.7 "explainable").

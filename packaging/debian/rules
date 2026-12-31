@@ -11,3 +11,5 @@ override_dh_auto_install:
 	install -Dm644 target/x86_64-unknown-uefi/release/myboot.efi \
 	  debian/myboot/usr/lib/myboot/myboot.efi
 	install -Dm755 host-cli/target/release/myboot debian/myboot/usr/bin/myboot
+	install -Dm644 packaging/systemd/myboot-bless.service \
+	  debian/myboot/usr/lib/systemd/system/myboot-bless.service

@@ -21,6 +21,7 @@ fn main() -> ExitCode {
         "uninstall" => commands::uninstall::run(rest),
         "status" => commands::status::run(),
         "bless" => commands::bless::run(rest),
+        "reset-tries" => commands::reset_tries::run(),
         "config" => commands::config::run(rest),
         "boot-order" => commands::boot_order::run(),
         "help" | "-h" | "--help" => { commands::print_help(); Ok(()) }

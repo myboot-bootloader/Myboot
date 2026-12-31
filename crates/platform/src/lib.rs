@@ -18,6 +18,7 @@ pub mod gop;
 pub mod secureboot;
 pub mod vars;
 pub mod volume;
+pub mod watchdog;
 
 pub use fs::UefiFileStore;
 pub use gop::Framebuffer;

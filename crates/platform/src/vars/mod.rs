@@ -69,6 +69,15 @@ impl VarStore for UefiVarStore {
         runtime::set_variable(&cname, vendor, attrs, value).map_err(|e| map_err(e.status()))
     }
 
+    fn set_volatile(&mut self, ns: VarNamespace, name: &str, value: &[u8]) -> IoResult<()> {
+        let cname = to_cstr16(name)?;
+        let vendor = Self::vendor(ns);
+        // No NON_VOLATILE bit: kept in RAM, visible to the OS (RUNTIME_ACCESS)
+        // until the next reset, never written to flash.
+        let attrs = VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
+        runtime::set_variable(&cname, vendor, attrs, value).map_err(|e| map_err(e.status()))
+    }
+
     fn delete(&mut self, ns: VarNamespace, name: &str) -> IoResult<()> {
         let cname = to_cstr16(name)?;
         let vendor = Self::vendor(ns);

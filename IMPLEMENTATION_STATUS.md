@@ -130,6 +130,38 @@ Full details and numbers are in `TESTLOG.md`.
   - A7 (narrowing controller connect) and A8 (BootOrder-only variable scan) were skipped
     by decision.
 
+## Cross-boot rollback (Challenge 5 — 2026-10-24/25)
+
+Full evidence is in `TESTLOG.md`.
+
+- **Implemented:** MyBoot now carries tries across boots.
+  - The BootAttempt marker records an attempt counter and a session nonce.
+  - `transaction::reconcile` keeps LastGood / BootExhausted / BlessSeen with the minimum
+    of NV writes: one per ordinary boot.
+  - Policy never auto-selects an exhausted entry, and a manual pick is a fresh attempt.
+  - The UEFI watchdog is off while the menu is interactive, and armed for the loader
+    (`watchdog_secs`, default 300).
+  - Installers now write a config the parser accepts.
+- **Counting only applies to OS families that have confirmed once**, so an OS without an
+  agent (Windows today) is never locked out. `confirm = false` and
+  `myboot reset-tries` are the escape hatches.
+- **PROVEN in QEMU** (fixture EFI apps standing in for an OS):
+  - an idle menu no longer resets;
+  - a hanging loader resets after `watchdog_secs`;
+  - an OS that confirms once and then crashes is exhausted after `max_tries`, and policy
+    moves on;
+  - a never-confirming OS is never exhausted;
+  - with everything exhausted, the menu waits with no countdown.
+- **PROVEN in a NixOS VM** (OVMF, real efivarfs):
+  - the `nixosModules.myboot` bless unit runs after boot-complete.target;
+  - it refuses without a BootSession;
+  - it writes through the immutable efivarfs marker.
+- **UNPROVEN:**
+  - a real Linux booted through MyBoot blessing itself (hardware tests B-2..B-4);
+  - Windows: no agent; design only, in `docs/design/windows-confirm-agent.md`;
+  - the menu does not yet mark exhausted entries.
+- Host tests: 162 pure-crate + 8 host-cli, 0 failures.
+
 ## Real-OS chainload testing
 
 **ISO test PROVEN on QEMU/OVMF (2026-10-24).** Under MyBoot, the Ubuntu 26.04.1 server ISO

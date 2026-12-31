@@ -40,6 +40,9 @@ pub struct Config {
     pub policy: PolicyKind,
     pub confirm: bool,
     pub max_tries: u8,
+    /// UEFI watchdog budget (seconds) given to the chosen loader at handoff;
+    /// 0 = leave it disarmed. Default 300, what firmware gives a boot option.
+    pub watchdog_secs: u32,
     pub rollback: RollbackKind,
     pub entries: Vec<EntrySpec>,
 }
@@ -58,7 +61,23 @@ pub enum ConfigError {
     UnknownDefault(String),
 }
 
+/// The UEFI spec's boot-option watchdog: firmware arms 5 minutes before it
+/// starts a boot option, so a loader started by MyBoot gets the same budget.
+pub const DEFAULT_WATCHDOG_SECS: u32 = 300;
+
+/// The `default` value that pins nothing (what every installer writes).
+pub const AUTO_DEFAULT: &str = "auto";
+
 impl Config {
+    /// The pinned default entry id, or `None` for `default = "auto"`.
+    pub fn pinned_default(&self) -> Option<&str> {
+        if self.default == AUTO_DEFAULT {
+            None
+        } else {
+            Some(self.default.as_str())
+        }
+    }
+
     /// Parse and validate the config from raw ESP bytes.
     pub fn parse(input: &str) -> Result<Config, ConfigError> {
         let doc = toml::parse(input).map_err(|e| ConfigError::Parse {
@@ -100,6 +119,11 @@ impl Config {
         if max_tries == 0 {
             return Err(ConfigError::Invalid("max_tries"));
         }
+        let watchdog_secs = match tx.and_then(|t| t.get("watchdog_secs")) {
+            Some(v) => u32::try_from(v.as_int().ok_or(ConfigError::Invalid("watchdog_secs"))?)
+                .map_err(|_| ConfigError::Invalid("watchdog_secs"))?,
+            None => DEFAULT_WATCHDOG_SECS,
+        };
 
         let rollback = match doc
             .tables_named("recovery")
@@ -143,7 +167,8 @@ impl Config {
 
         // `default` must resolve to a declared entry OR a well-known dynamic id
         // (e.g. "nixos.current" is resolved at discovery time, not declared here).
-        let is_dynamic = default.contains('.');
+        // "auto" = no pinned default: the policy picks last-good / healthiest.
+        let is_dynamic = default == AUTO_DEFAULT || default.contains('.');
         if !is_dynamic && !entries.iter().any(|e| e.id == default) {
             return Err(ConfigError::UnknownDefault(default));
         }
@@ -154,6 +179,7 @@ impl Config {
             policy,
             confirm,
             max_tries,
+            watchdog_secs,
             rollback,
             entries,
         })
@@ -232,6 +258,68 @@ mod tests {
         assert_eq!(
             Config::parse(c).unwrap_err(),
             ConfigError::Invalid("max_tries")
+        );
+    }
+
+    /// Extract the text between two markers (the config block an installer writes).
+    fn block<'a>(src: &'a str, open: &str, close: &str) -> &'a str {
+        let start = src.find(open).expect("open marker") + open.len();
+        let len = src[start..].find(close).expect("close marker");
+        &src[start..start + len]
+    }
+
+    fn assert_installer_config(text: &str, who: &str) {
+        let cfg = Config::parse(text).unwrap_or_else(|e| panic!("{who} config rejected: {e:?}"));
+        assert_eq!(cfg.pinned_default(), None, "{who}: default must be auto");
+        assert_eq!(cfg.timeout_secs, 5, "{who}");
+        assert_eq!(cfg.max_tries, 3, "{who}");
+        assert!(cfg.confirm, "{who}");
+        assert_eq!(cfg.rollback, RollbackKind::LastGood, "{who}");
+    }
+
+    #[test]
+    fn every_installer_writes_a_config_the_firmware_parser_accepts() {
+        // The EXACT text each installer writes. All three used to be rejected
+        // (UnknownDefault + keys the schema never reads), so every installed
+        // MyBoot silently ran on built-in defaults.
+        assert_installer_config(
+            include_str!("../../../host-cli/src/default_config.toml"),
+            "myboot install",
+        );
+        let sh = include_str!("../../../install.sh");
+        assert_installer_config(block(sh, "<<'CFG'\n", "\nCFG"), "install.sh");
+        let ps1 = include_str!("../../../install.ps1");
+        assert_installer_config(block(ps1, "$cfg = @'\n", "\n'@"), "install.ps1");
+    }
+
+    #[test]
+    fn auto_default_pins_nothing_and_named_default_is_pinned() {
+        let auto = Config::parse("default = \"auto\"\n").unwrap();
+        assert_eq!(auto.pinned_default(), None);
+        let named = Config::parse("default = \"win\"\n[[entry]]\nid = \"win\"\n").unwrap();
+        assert_eq!(named.pinned_default(), Some("win"));
+    }
+
+    #[test]
+    fn watchdog_secs_defaults_to_300_parses_and_rejects_bad_values() {
+        let base = "default = \"auto\"\n[transaction]\n";
+        assert_eq!(
+            Config::parse(base).unwrap().watchdog_secs,
+            DEFAULT_WATCHDOG_SECS
+        );
+        let off = alloc::format!("{base}watchdog_secs = 0\n");
+        assert_eq!(Config::parse(&off).unwrap().watchdog_secs, 0);
+        let twenty = alloc::format!("{base}watchdog_secs = 20\n");
+        assert_eq!(Config::parse(&twenty).unwrap().watchdog_secs, 20);
+        let neg = alloc::format!("{base}watchdog_secs = -1\n");
+        assert_eq!(
+            Config::parse(&neg),
+            Err(ConfigError::Invalid("watchdog_secs"))
+        );
+        let text = alloc::format!("{base}watchdog_secs = \"x\"\n");
+        assert_eq!(
+            Config::parse(&text),
+            Err(ConfigError::Invalid("watchdog_secs"))
         );
     }
 }

@@ -66,8 +66,13 @@ The current, ordered work is in **`TASKS.md`** — start there.
 - PROVEN on QEMU/OVMF (2026-10-24, see TESTLOG.md): chainloading a **real OS loader
   that must find its own files** via the device-path path. Ubuntu 26.04.1 server ISO
   reached its installer; Parrot 7.3 ISO reached its live desktop.
+- PROVEN (QEMU fixtures + NixOS VM, 2026-10-25, see TESTLOG.md): cross-boot rollback.
+  Attempts are counted and an entry is exhausted after max_tries; never-confirmed OS
+  families are never counted; the idle menu no longer trips the watchdog. The Linux bless
+  unit/module writes through immutable efivarfs and refuses without a BootSession.
 - UNPROVEN: the same on real hardware; installed (on-disk) OSes such as Windows Boot
-  Manager or an installed shim/GRUB; Secure Boot enabled.
+  Manager or an installed shim/GRUB; Secure Boot enabled; a real Linux booted through
+  MyBoot blessing itself; any Windows confirm agent (design only, needs a §0.7 decision).
 
 ---
 

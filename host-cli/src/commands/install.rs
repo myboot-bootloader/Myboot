@@ -14,24 +14,9 @@ const ESP_CANDIDATES: &[&str] = &["/boot/efi", "/boot", "/efi"];
 /// Where MyBoot installs itself on the ESP.
 const INSTALL_SUBDIR: &str = "EFI/MyBoot";
 
-const DEFAULT_CONFIG: &str = "\
-# MyBoot configuration (created by `myboot install`).
-# Edit `default` to the entry id you want to boot by default, then run
-# `myboot config validate` to check it.
-
-default = \"nixos:gen-current\"
-timeout_secs = 5
-policy = \"last-good-then-default\"   # or \"default\"
-confirm = true
-max_tries = 3
-rollback = \"last-good\"               # or \"fallback\" / \"none\"
-
-# Optional explicit entries (discovery finds most automatically):
-# [[entry]]
-# id = \"windows:default\"
-# method = \"efi-chainload\"
-# loader = \"\\\\EFI\\\\Microsoft\\\\Boot\\\\bootmgfw.efi\"
-";
+/// The config `myboot install` writes. Kept in its own file so the `config`
+/// crate's tests parse exactly this text with the in-firmware parser.
+const DEFAULT_CONFIG: &str = include_str!("../default_config.toml");
 
 pub fn run(args: &[String]) -> CmdResult {
     let efi = flag_value(args, "--efi").map(PathBuf::from);

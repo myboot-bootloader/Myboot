@@ -20,6 +20,8 @@ jobs:
             echo "== testing $c =="
             cargo test -p "$c" --target x86_64-unknown-linux-gnu
           done
+      - name: cargo test (host CLI, outside the no_std workspace)
+        run: cargo test --manifest-path host-cli/Cargo.toml --target x86_64-unknown-linux-gnu
 
   build-efi:
     name: build myboot.efi

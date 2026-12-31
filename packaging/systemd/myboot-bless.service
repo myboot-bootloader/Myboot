@@ -1,0 +1,28 @@
+# Confirm ("bless") the current MyBoot boot once the system is up and healthy.
+# Not enabled by default:  systemctl enable myboot-bless.service
+# To refuse confirmation when any unit failed, also enable systemd's check:
+#   systemctl enable systemd-boot-check-no-failures.service
+# (it is RequiredBy=boot-complete.target and ordered before it).
+#
+# DefaultDependencies=no (as in systemd's own systemd-bless-boot.service): with
+# default dependencies, multi-user.target would be ordered AFTER this unit, while
+# boot-complete.target (which this unit waits for) is ordered after
+# multi-user.target via systemd-boot-check-no-failures.service — an ordering
+# cycle that systemd breaks by dropping boot-complete.target.
+[Unit]
+Description=Mark the current MyBoot boot as good
+Documentation=https://github.com/myboot-bootloader/Myboot
+DefaultDependencies=no
+Requires=boot-complete.target
+After=local-fs.target boot-complete.target
+Conflicts=shutdown.target
+Before=shutdown.target
+ConditionPathIsDirectory=/sys/firmware/efi/efivars
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/myboot bless
+
+[Install]
+WantedBy=multi-user.target
