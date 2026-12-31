@@ -30,10 +30,11 @@ OVMF) and lists any number of OSes across any number of disks.
 curl -fsSL https://raw.githubusercontent.com/ctrl-routing-Mosesgarlic/Myboot/main/install.sh | sudo sh
 ```
 
-**Windows** (PowerShell — prompts for Administrator elevation itself, no `sudo`):
+**Windows** (PowerShell or Command Prompt — choose **Yes** when Windows asks, and it
+installs in a new administrator window):
 
 ```powershell
-irm https://raw.githubusercontent.com/ctrl-routing-Mosesgarlic/Myboot/main/install.ps1 | iex
+powershell -c "irm https://raw.githubusercontent.com/myboot-bootloader/Myboot/main/install.ps1 | iex"
 ```
 
 Both downloads the latest released `myboot.efi`, verify its checksum, install it to

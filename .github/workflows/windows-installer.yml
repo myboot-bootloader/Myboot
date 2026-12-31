@@ -1,0 +1,38 @@
+name: windows-installer
+on:
+  push:
+    branches: [main]
+    paths: [install.ps1, README.md, INSTALL_GUIDE.md, test/integration/windows/**, .github/workflows/windows-installer.yml]
+  pull_request:
+    paths: [install.ps1, README.md, INSTALL_GUIDE.md, test/integration/windows/**, .github/workflows/windows-installer.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: ${{ matrix.tag }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        tag: [Window, Admin, Disks]
+        include:
+          - { os: windows-11-arm, tag: Arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      # The script exactly as a person downloads it, at the commit under test.
+      MYBOOT_TEST_URL: https://raw.githubusercontent.com/${{ github.event.pull_request.head.repo.full_name || github.repository }}/${{ github.event.pull_request.head.sha || github.sha }}/install.ps1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the installer tests
+        shell: powershell
+        run: |
+          Import-Module Pester -MinimumVersion 5.0
+          $config = New-PesterConfiguration
+          $config.Run.Path = 'test/integration/windows'
+          $config.Run.Throw = $true
+          $config.Filter.Tag = '${{ matrix.tag }}'
+          $config.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $config

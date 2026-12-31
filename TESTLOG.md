@@ -793,3 +793,44 @@ Ran:
   unproven on hardware and Windows).
 - `docs/proposals/03` (guide §8) does not exist in this tree, so there was nothing to
   correct.
+
+## 2026-12-31 — install.ps1: works from an ordinary window, and its result can be read
+
+Reported by the owner: pasting the Windows command did not install MyBoot. Expected: paste,
+press Enter, and an administrator PowerShell opens and installs it.
+
+Reproduced on GitHub's Windows Server 2022 and 2025 machines (UEFI VMs), by typing the
+documented command into terminal windows with install.ps1 as it was on main:
+- Ordinary PowerShell window, 5.1 and 7: `exit 0` ran inside `iex`, so the person's own
+  window closed 2-3 s after Enter. The administrator window closed by itself after 5-10 s,
+  so its result, or its error, was gone before it could be read. (On these clean machines
+  the install behind it did succeed.)
+- Any failure in a window that was already elevated: `exit 1` closed that window too.
+- Command Prompt: `'irm' is not recognized as an internal or external command`.
+- A drive without a disk in it holding the first free-looking letter (Test-Path says False):
+  `The requested access path is already in use.`, nothing installed.
+- A second disk with its own ESP: MyBoot went to that disk, not to the one Windows uses.
+- Windows on ARM: the x86-64 loader was installed and "Done" was printed.
+Which of these the owner's machine hit is not known; the 2026-10-23 bug stopped every
+ordinary Windows install before that date.
+
+Change: install.ps1 is now a launcher plus an installer that always runs in its own process.
+The launcher never calls `exit`. The administrator window waits for Enter. Options reach it
+as escaped assignments. The ESP is the one marked IsSystem; the drive letter comes from
+DriveInfo; ARM is refused; the release is fetched from its download links instead of the
+rate-limited API, and a missing checksum now stops the install. The entry is found in the
+boot store by loader path and partition, so the `.firmware-entry` file is no longer written.
+The documented command is now `powershell -c "irm ... | iex"`, and `-Uninstall` removes it.
+The address is the repository's current owner, not the redirect from its old one.
+
+Ran: `windows-installer` workflow (test/integration/windows, 21 tests), Pester 5 on
+windows-2022, windows-2025 and windows-11-arm: all passed. They cover install, failure and
+uninstall typed into Windows PowerShell 5.1, PowerShell 7 and Command Prompt windows that are
+not elevated; the UAC prompt appearing and being dismissed; the Boot#### variable holding the
+right partition GUID and path; re-run, takeover of an older install, a second ESP, a taken
+drive letter; and other ESP files and boot entries being unchanged after uninstall.
+
+Status: PROVEN on Windows VMs: installing, registering in firmware variables, uninstalling.
+Still UNPROVEN: firmware starting the entry on real hardware, MyBoot then starting Windows,
+Secure Boot on, a legacy BIOS machine, and a person pressing Yes on the UAC prompt (the VMs
+approve it by policy).

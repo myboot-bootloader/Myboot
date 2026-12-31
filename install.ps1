@@ -2,7 +2,13 @@
 <#
 MyBoot one-line installer for Windows.
 
-    irm https://raw.githubusercontent.com/ctrl-routing-Mosesgarlic/Myboot/main/install.ps1 | iex
+Paste into Windows PowerShell, PowerShell 7 or Command Prompt:
+
+    powershell -c "irm https://raw.githubusercontent.com/myboot-bootloader/Myboot/main/install.ps1 | iex"
+
+Remove MyBoot again:
+
+    powershell -c "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/myboot-bootloader/Myboot/main/install.ps1))) -Uninstall"
 
 Downloads the latest released myboot.efi from GitHub, verifies its SHA-256,
 installs it to <ESP>\EFI\MyBoot\BOOTX64.EFI, writes a default config (only if
@@ -11,13 +17,16 @@ formats a disk or removes another OS's loader -- it only writes \EFI\MyBoot and
 adds one firmware boot entry. This is the Windows counterpart to install.sh
 (same env-var knobs, same "coexist, never destroy" contract).
 
-Design notes vs. a naive script:
-  * All bcdedit interaction is LOCALE-INDEPENDENT. We never parse translated
-    English strings; we extract GUIDs by their universal format and detect our
-    own entry via a GUID we persist next to the loader.
-  * Re-runs are idempotent: the stored GUID is reused (device/path refreshed) if
-    it still exists, otherwise a fresh entry is created.
-  * Secure Boot is checked and the user is warned (MyBoot is not signed yet).
+How it runs:
+  * The launcher (bottom of this file) runs in the window the command was pasted
+    into. It never calls `exit`, which would close that window.
+  * The installer ($installer) always runs in its own Windows PowerShell process:
+    a new administrator window behind a UAC prompt, or the same window when that
+    is already elevated. An administrator window opened for it stays open until
+    Enter is pressed, so its result can be read.
+  * bcdedit output is read LOCALE-INDEPENDENTLY: by GUID, loader path and
+    partition, never by translated text. The boot store itself is the only record
+    of our entry, so re-runs find it and do not add a second one.
 
 Options via environment variables (same names as install.sh):
     MYBOOT_REPO            override the source repo (default below)
@@ -25,145 +34,150 @@ Options via environment variables (same names as install.sh):
     MYBOOT_ESP             override ESP auto-detection, e.g. "S:"
     MYBOOT_NO_REGISTER=1   skip the bcdedit entry (just place the files)
     MYBOOT_MAKE_DEFAULT=1  put MyBoot first in the firmware display order
-    MYBOOT_UNINSTALL=1     remove \EFI\MyBoot and the MyBoot firmware entry
+    MYBOOT_UNINSTALL=1     same as -Uninstall
 #>
 
 [CmdletBinding()]
-param()
+param([switch]$Uninstall)
 
-Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+# A child scope, so nothing below leaks into the window the command was pasted into.
+& {
+    param([bool]$Uninstall)
 
-$InstallScriptUrl = 'https://raw.githubusercontent.com/ctrl-routing-Mosesgarlic/Myboot/main/install.ps1'
-$Repo    = if ($env:MYBOOT_REPO) { $env:MYBOOT_REPO } else { 'ctrl-routing-Mosesgarlic/Myboot' }
-$Tag     = if ($env:MYBOOT_TAG)  { $env:MYBOOT_TAG }  else { 'latest' }
-$Label   = 'MyBoot'
-$SubDir  = 'EFI\MyBoot'
-$UA      = @{ 'User-Agent' = 'myboot-install.ps1' }
-$GuidRx  = '\{[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\}'
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = 'Stop'
 
-function Say  ($m) { Write-Host "[myboot] $m" -ForegroundColor Cyan }
-function Ok   ($m) { Write-Host "[ ok ]   $m" -ForegroundColor Green }
-function Warn ($m) { Write-Host "[warn]   $m" -ForegroundColor Yellow }
-function Die  ($m) { Write-Host "[fail]   $m" -ForegroundColor Red; exit 1 }
+    # ==========================================================================
+    # The installer. Runs elevated, from a file the launcher writes. The launcher
+    # puts $holdWindow (keep the window open at the end) in front of this text.
+    # ==========================================================================
+    $installer = {
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'   # the 5.1 progress bar hides messages and slows downloads
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-# --- 1. elevate: self-relaunch with a UAC prompt if we aren't admin -----------
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$isAdmin  = ([Security.Principal.WindowsPrincipal]$identity).IsInRole(
-              [Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) {
-    Say 'not elevated; requesting Administrator (UAC prompt)...'
-    $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File')
-    if ($PSCommandPath) {
-        Start-Process powershell.exe -Verb RunAs -ArgumentList ($psArgs + "`"$PSCommandPath`"")
-    } else {
-        # Invoked as `irm ... | iex`: there is no file on disk. Re-fetch this same
-        # script, forward the env-var knobs, write it WITHOUT a BOM (a BOM breaks
-        # `powershell -File`), and relaunch elevated from the temp file.
-        $prologue = foreach ($n in 'MYBOOT_REPO','MYBOOT_TAG','MYBOOT_ESP','MYBOOT_NO_REGISTER','MYBOOT_MAKE_DEFAULT','MYBOOT_UNINSTALL') {
-            $v = [Environment]::GetEnvironmentVariable($n)
-            if ($v) { "`$env:$n = '$v'" }
+        $repo        = if ($env:MYBOOT_REPO) { $env:MYBOOT_REPO } else { 'myboot-bootloader/Myboot' }
+        $tag         = if ($env:MYBOOT_TAG)  { $env:MYBOOT_TAG }  else { 'latest' }
+        $label       = 'MyBoot'
+        $subDir      = 'EFI\MyBoot'
+        $loaderPath  = "\$subDir\BOOTX64.EFI"
+        $espTypeGuid = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'   # UEFI spec: EFI System Partition
+        $guidPattern = '\{[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\}'
+
+        function Say  ($m) { Write-Host "[myboot] $m" -ForegroundColor Cyan }
+        function Ok   ($m) { Write-Host "[ ok ]   $m" -ForegroundColor Green }
+        function Warn ($m) { Write-Host "[warn]   $m" -ForegroundColor Yellow }
+        function Fail ($m) { Write-Host "[fail]   $m" -ForegroundColor Red }
+
+        # --- preflight --------------------------------------------------------
+        function Assert-Supported {
+            if ($PSVersionTable.PSVersion -lt [version]'5.1') {
+                throw "Windows PowerShell 5.1 is needed, this is $($PSVersionTable.PSVersion)."
+            }
+            # The machine-wide value, because an emulated process sees AMD64 on ARM.
+            $cpu = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
+            if ($cpu -ne 'AMD64') { throw "MyBoot is built for 64-bit Intel/AMD PCs; this one is $cpu." }
+
+            # Get-ComputerInfo wraps the Win32 GetFirmwareType() API (Windows 8+), which works on a
+            # full Windows install. The PEFirmwareType registry value is documented only for WinPE
+            # and is absent on normal Windows, so it must not be used here.
+            $firmwareType = (Get-ComputerInfo -Property BiosFirmwareType).BiosFirmwareType
+            if ($firmwareType -ne 'Uefi') {
+                throw "not a UEFI system (BiosFirmwareType=$firmwareType); MyBoot is UEFI-only."
+            }
         }
-        $body = Invoke-RestMethod -Uri $InstallScriptUrl -Headers $UA -UseBasicParsing
-        $text = (($prologue + $body) -join "`r`n")
-        $tmp  = Join-Path $env:TEMP 'myboot-install.ps1'
-        [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding($false)))
-        Start-Process powershell.exe -Verb RunAs -ArgumentList ($psArgs + "`"$tmp`"")
-    }
-    exit 0
-}
 
-# --- 2. preflight: UEFI + Secure Boot -----------------------------------------
-# Get-ComputerInfo wraps the Win32 GetFirmwareType() API (Windows 8+), which works on a
-# full Windows install. The PEFirmwareType registry value is documented only for WinPE
-# and is absent on normal Windows, so it must not be used here.
-$firmwareType = (Get-ComputerInfo -Property BiosFirmwareType).BiosFirmwareType
-if ($firmwareType -ne 'Uefi') {
-    Die "not a UEFI system (BiosFirmwareType=$firmwareType); MyBoot is UEFI-only."
-}
-
-try {
-    if (Confirm-SecureBootUEFI) {
-        Warn 'Secure Boot is ENABLED. MyBoot is not signed yet, so firmware will refuse to run it.'
-        Warn 'Disable Secure Boot in your firmware settings (or enroll MyBoot via MokManager) before booting it.'
-    }
-} catch { }   # Confirm-SecureBootUEFI throws on firmware that lacks the variable; ignore.
-
-# --- 3. locate the ESP (mount a temp letter if it has none) -------------------
-$Esp = $env:MYBOOT_ESP
-$espPartition = $null
-$mountedAccessPath = $null
-if (-not $Esp) {
-    # {c12a7328-f81f-11d2-ba4b-00a0c93ec93b} is the UEFI EFI System Partition GUID.
-    $espPartition = Get-Partition -ErrorAction SilentlyContinue |
-        Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' } | Select-Object -First 1
-    if (-not $espPartition) { Die 'could not find the EFI System Partition; set $env:MYBOOT_ESP = "X:" and re-run.' }
-
-    $existing = $espPartition.AccessPaths | Where-Object { $_ -match '^[A-Za-z]:\\$' } | Select-Object -First 1
-    if ($existing) {
-        $Esp = $existing.TrimEnd('\')
-    } else {
-        $letter = 68..90 | ForEach-Object { [char]$_ } | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 1
-        if (-not $letter) { Die 'no free drive letter to mount the ESP.' }
-        $mountedAccessPath = "${letter}:\"
-        Add-PartitionAccessPath -DiskNumber $espPartition.DiskNumber -PartitionNumber $espPartition.PartitionNumber -AccessPath $mountedAccessPath
-        $Esp = "${letter}:"
-        Say "mounted the ESP at $Esp (will unmount when done)"
-    }
-}
-$Esp  = $Esp.TrimEnd('\')
-$dest = Join-Path "$Esp\" $SubDir
-Say "using ESP: $Esp"
-
-try {
-    # --- 4. uninstall path ----------------------------------------------------
-    if ($env:MYBOOT_UNINSTALL -eq '1') {
-        $markerPath = Join-Path $dest '.firmware-entry'
-        if (Test-Path $markerPath) {
-            $guid = (Get-Content $markerPath -Raw).Trim()
-            if ($guid -match $GuidRx) { & bcdedit /delete $guid /f | Out-Null; Ok "removed firmware entry $guid" }
+        function Test-SecureBoot {
+            # Confirm-SecureBootUEFI throws on firmware that has no Secure Boot at all.
+            try { [bool](Confirm-SecureBootUEFI) } catch { $false }
         }
-        if (Test-Path $dest) { Remove-Item $dest -Recurse -Force; Ok "removed $dest" }
-        Ok 'MyBoot uninstalled. Your other loaders were never touched.'
-        return
-    }
 
-    # --- 5. resolve the release asset -----------------------------------------
-    $apiBase = "https://api.github.com/repos/$Repo/releases"
-    $metaUrl = if ($Tag -eq 'latest') { "$apiBase/latest" } else { "$apiBase/tags/$Tag" }
-    Say "resolving myboot.efi from $Repo ($Tag)"
-    try { $release = Invoke-RestMethod -Uri $metaUrl -Headers $UA -UseBasicParsing }
-    catch { Die "could not reach GitHub API for $Repo. $($_.Exception.Message)" }
-    $efiAsset = $release.assets | Where-Object { $_.name -eq 'myboot.efi' } | Select-Object -First 1
-    $shaAsset = $release.assets | Where-Object { $_.name -eq 'myboot.efi.sha256' } | Select-Object -First 1
-    if (-not $efiAsset) { Die "release '$Tag' has no myboot.efi asset." }
+        # --- EFI System Partition ----------------------------------------------
+        function Find-EspPartition {
+            $all = @(Get-Partition -ErrorAction SilentlyContinue | Where-Object { $_.GptType -eq $espTypeGuid })
+            # Other disks can have an ESP too; IsSystem marks the one this Windows started from.
+            $system = @($all | Where-Object { $_.IsSystem })
+            if ($system.Count -eq 1) { return $system[0] }
+            if ($all.Count -eq 1)    { return $all[0] }
+            throw "found $($all.Count) EFI System Partitions and cannot tell which one to use; set `$env:MYBOOT_ESP = 'X:' and re-run."
+        }
 
-    # --- 6. download + verify --------------------------------------------------
-    $tmpDir = Join-Path $env:TEMP ([Guid]::NewGuid().ToString())
-    New-Item -ItemType Directory -Path $tmpDir | Out-Null
-    try {
-        $efiTmp = Join-Path $tmpDir 'myboot.efi'
-        Say 'downloading myboot.efi'
-        Invoke-WebRequest -Uri $efiAsset.browser_download_url -OutFile $efiTmp -Headers $UA -UseBasicParsing
+        function Get-FreeDriveLetter {
+            # DriveInfo also lists drives without a disk in them (card readers, DVD drives),
+            # which Test-Path reports as missing although their letter is taken.
+            $used = @([IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name })
+            foreach ($letter in [char[]](68..90)) { if ("${letter}:\" -notin $used) { return $letter } }
+            throw 'no free drive letter to mount the EFI System Partition.'
+        }
 
-        if ($shaAsset) {
-            $shaTmp = Join-Path $tmpDir 'myboot.efi.sha256'
-            Invoke-WebRequest -Uri $shaAsset.browser_download_url -OutFile $shaTmp -Headers $UA -UseBasicParsing
-            $expect = ((Get-Content $shaTmp -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
-            $actual = (Get-FileHash -Algorithm SHA256 -Path $efiTmp).Hash.ToLowerInvariant()
-            if ($expect -ne $actual) { Die "checksum mismatch (expected $expect, got $actual)." }
+        # Returns the root to install to, and what to unmount afterwards (or $null).
+        function Open-Esp {
+            if ($env:MYBOOT_ESP) {
+                $root = $env:MYBOOT_ESP.TrimEnd('\')
+                if (-not (Test-Path -LiteralPath "$root\" -PathType Container)) { throw "MYBOOT_ESP '$root' does not exist." }
+                return @{ Root = $root; Mount = $null }
+            }
+            $partition = Find-EspPartition
+            $lettered  = $partition.AccessPaths | Where-Object { $_ -match '^[A-Za-z]:\\$' } | Select-Object -First 1
+            if ($lettered) { return @{ Root = $lettered.TrimEnd('\'); Mount = $null } }
+
+            $mount = @{
+                DiskNumber      = $partition.DiskNumber
+                PartitionNumber = $partition.PartitionNumber
+                AccessPath      = "$(Get-FreeDriveLetter):\"
+            }
+            Add-PartitionAccessPath @mount
+            $root = $mount.AccessPath.TrimEnd('\')
+            Say "mounted the ESP at $root (will unmount when done)"
+            return @{ Root = $root; Mount = $mount }
+        }
+
+        function Close-Esp ($esp) {
+            if (-not $esp.Mount) { return }
+            $mount = $esp.Mount
+            try   { Remove-PartitionAccessPath @mount; Say 'unmounted the temporary ESP drive letter' }
+            catch { Warn "could not unmount $($esp.Root); it goes away at the next restart. $($_.Exception.Message)" }
+        }
+
+        # --- release download ---------------------------------------------------
+        # Release download links, not the GitHub API: the API allows an address only
+        # 60 requests an hour, shared by everyone behind the same network.
+        function Save-ReleaseFile ($name) {
+            $base = if ($tag -eq 'latest') { "https://github.com/$repo/releases/latest/download" }
+                    else                   { "https://github.com/$repo/releases/download/$tag" }
+            $file = Join-Path $workFolder $name
+            try   { Invoke-WebRequest -Uri "$base/$name" -OutFile $file -UseBasicParsing }
+            catch { throw "could not download $base/$name. $($_.Exception.Message)" }
+            return $file
+        }
+
+        function Save-VerifiedLoader {
+            Say "downloading myboot.efi from $repo ($tag)"
+            $loader   = Save-ReleaseFile 'myboot.efi'
+            $checksum = Save-ReleaseFile 'myboot.efi.sha256'
+            $expect = ((Get-Content -LiteralPath $checksum -Raw).Trim() -split '\s+')[0]
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $loader).Hash
+            if ($expect -ne $actual) { throw "checksum mismatch (expected $expect, got $actual)." }
             Ok 'checksum verified'
-        } else {
-            Warn 'no checksum asset; skipping verification.'
+            return $loader
         }
 
-        # --- 7. place on the ESP (coexisting) ---------------------------------
-        New-Item -ItemType Directory -Path $dest -Force | Out-Null
-        Copy-Item -Path $efiTmp -Destination (Join-Path $dest 'BOOTX64.EFI') -Force
-        $cfgPath = Join-Path $dest 'config.toml'
-        if (-not (Test-Path $cfgPath)) {
-            $cfg = @'
+        # --- files on the ESP ----------------------------------------------------
+        function Install-Files ($root, $loader) {
+            $dest = "$root\$subDir"
+            New-Item -ItemType Directory -Path $dest -Force | Out-Null
+            $target = "$root$loaderPath"
+            Copy-Item -LiteralPath $loader -Destination $target -Force
+            if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $loader).Hash) {
+                throw "the copy at $target does not match the download."
+            }
+
+            $cfgPath = "$dest\config.toml"
+            if (Test-Path -LiteralPath $cfgPath) {
+                Say 'config exists, left unchanged'
+            } else {
+                $cfg = @'
 # MyBoot configuration (created by install.ps1; safe to edit).
 default = "auto"
 timeout = 5
@@ -176,63 +190,198 @@ max_tries = 3
 [recovery]
 rollback = "last-good"
 '@
-            [IO.File]::WriteAllText($cfgPath, $cfg, (New-Object Text.ASCIIEncoding))
-            Say "created $cfgPath"
-        } else {
-            Say 'config exists, left unchanged'
+                [IO.File]::WriteAllText($cfgPath, $cfg, (New-Object Text.ASCIIEncoding))
+                Say "created $cfgPath"
+            }
+            Ok "MyBoot placed at $dest (other loaders untouched)"
         }
-        Ok "MyBoot placed at $dest (other loaders untouched)"
 
-        # --- 8. register the firmware entry (idempotent, locale-independent) ---
-        if ($env:MYBOOT_NO_REGISTER -eq '1') {
-            Say 'skipping firmware registration (MYBOOT_NO_REGISTER=1). Register manually:'
-            Say "  bcdedit /copy {bootmgr} /d `"MyBoot`""
-            Say "  bcdedit /set <new-guid> device partition=$Esp"
-            Say "  bcdedit /set <new-guid> path \$SubDir\BOOTX64.EFI"
-            Say '  bcdedit /set {fwbootmgr} displayorder <new-guid> /addlast'
-        } else {
-            $markerPath = Join-Path $dest '.firmware-entry'
-            $firmwareEnum = (& bcdedit /enum firmware) -join "`n"
-            $guid = $null
+        function Remove-Files ($root) {
+            $dest = "$root\$subDir"
+            if (-not (Test-Path -LiteralPath $dest)) { return $false }
+            Remove-Item -LiteralPath $dest -Recurse -Force
+            Ok "removed $dest"
+            return $true
+        }
 
-            # Reuse our previously-created entry if it still exists (GUID match is
-            # locale-independent). Otherwise create a fresh one.
-            if (Test-Path $markerPath) {
-                $saved = (Get-Content $markerPath -Raw).Trim()
-                if ($saved -match $GuidRx -and $firmwareEnum -match [regex]::Escape($saved)) { $guid = $saved }
+        # --- firmware boot entry ---------------------------------------------------
+        function Invoke-Bcdedit ([string[]]$arguments) {
+            $output = & "$env:SystemRoot\System32\bcdedit.exe" @arguments | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "bcdedit $($arguments -join ' ') failed. $($output.Trim())" }
+            return $output
+        }
+
+        # One object per firmware entry: its identifier line and its whole text. bcdedit prints
+        # each entry as a title, a line of dashes, the identifier line and then the settings.
+        function Get-FirmwareEntry {
+            $sections = (Invoke-Bcdedit '/enum', 'firmware') -split '(?m)^-{3,}\s*$' | Select-Object -Skip 1
+            foreach ($section in $sections) {
+                $text = $section.Trim()
+                [pscustomobject]@{ Identifier = ($text -split "`n")[0]; Text = $text }
+            }
+        }
+
+        # GUIDs of the entries that start the loader on this ESP.
+        function Get-MyBootGuid ($root) {
+            foreach ($entry in Get-FirmwareEntry) {
+                $ours = $entry.Text -match "\s$([regex]::Escape($loaderPath))(\s|$)" -and
+                        $entry.Text -match "\spartition=$([regex]::Escape($root))(\s|$)"
+                if ($ours -and $entry.Identifier -match $guidPattern) { $Matches[0] }
+            }
+        }
+
+        function Test-InFirmwareOrder ($guid) {
+            $manager = Get-FirmwareEntry | Where-Object { $_.Identifier -match '\{fwbootmgr\}' }
+            return [bool]($manager -and $manager.Text -match [regex]::Escape($guid))
+        }
+
+        function New-MyBootEntry ($root) {
+            $copied = Invoke-Bcdedit '/copy', '{bootmgr}', '/d', $label
+            if ($copied -notmatch $guidPattern) { throw "bcdedit did not report the new entry's GUID. $($copied.Trim())" }
+            $guid = $Matches[0]
+            try {
+                Invoke-Bcdedit '/set', $guid, 'device', "partition=$root" | Out-Null
+                Invoke-Bcdedit '/set', $guid, 'path', $loaderPath | Out-Null
+            } catch {
+                # Half set up, it would be a second "Windows Boot Manager" called MyBoot.
+                Invoke-Bcdedit '/delete', $guid, '/f' | Out-Null
+                throw
+            }
+            return $guid
+        }
+
+        function Register-MyBoot ($root) {
+            $guid = Get-MyBootGuid $root | Select-Object -First 1
+            if ($guid) { Say 'firmware boot entry exists, reusing it' } else { $guid = New-MyBootEntry $root }
+
+            # An entry already in the order keeps the place its owner gave it.
+            if ($env:MYBOOT_MAKE_DEFAULT -eq '1') {
+                Invoke-Bcdedit '/set', '{fwbootmgr}', 'displayorder', $guid, '/addfirst' | Out-Null
+            } elseif (-not (Test-InFirmwareOrder $guid)) {
+                Invoke-Bcdedit '/set', '{fwbootmgr}', 'displayorder', $guid, '/addlast' | Out-Null
             }
 
-            if (-not $guid) {
-                $copyOut = (& bcdedit /copy '{bootmgr}' /d $Label) 2>&1 | Out-String
-                if ($LASTEXITCODE -ne 0) { Die "bcdedit /copy failed: $copyOut" }
-                $m = [regex]::Match($copyOut, $GuidRx)
-                if (-not $m.Success) { Die "could not parse the new entry GUID from bcdedit output." }
-                $guid = $m.Value
-                Set-Content -Path $markerPath -Value $guid -Encoding ascii
+            if ($guid -notin @(Get-MyBootGuid $root) -or -not (Test-InFirmwareOrder $guid)) {
+                throw "the firmware did not keep the '$label' boot entry ($guid)."
             }
-
-            & bcdedit /set $guid device "partition=$Esp"        | Out-Null
-            if ($LASTEXITCODE -ne 0) { Die "bcdedit /set device failed for $guid." }
-            & bcdedit /set $guid path "\$SubDir\BOOTX64.EFI"    | Out-Null
-            if ($LASTEXITCODE -ne 0) { Die "bcdedit /set path failed for $guid." }
-            & bcdedit /set $guid description $Label             | Out-Null
-
-            $addFlag = if ($env:MYBOOT_MAKE_DEFAULT -eq '1') { '/addfirst' } else { '/addlast' }
-            & bcdedit /set '{fwbootmgr}' displayorder $guid $addFlag | Out-Null
-            if ($LASTEXITCODE -ne 0) { Warn "could not set firmware display order (entry still created: $guid)." }
-            Ok "registered the '$Label' firmware boot entry ($guid) on $Esp"
+            Ok "registered the '$label' firmware boot entry ($guid)"
         }
-    } finally {
-        Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-} finally {
-    if ($mountedAccessPath -and $espPartition) {
-        Remove-PartitionAccessPath -DiskNumber $espPartition.DiskNumber -PartitionNumber $espPartition.PartitionNumber -AccessPath $mountedAccessPath -ErrorAction SilentlyContinue
-        Say 'unmounted the temporary ESP drive letter'
-    }
-}
 
-if ($env:MYBOOT_UNINSTALL -ne '1') {
-    Ok "Done. Reboot and pick 'MyBoot' from the firmware boot menu (F12/F2/Esc, varies by OEM)."
-    Say 'Your existing bootloader is untouched -- keep it as a fallback until MyBoot is proven.'
-}
+        function Unregister-MyBoot ($root) {
+            $removed = $false
+            foreach ($guid in @(Get-MyBootGuid $root)) {
+                Invoke-Bcdedit '/delete', $guid, '/f' | Out-Null
+                Ok "removed the firmware boot entry $guid"
+                $removed = $true
+            }
+            return $removed
+        }
+
+        function Show-ManualRegistration ($root) {
+            Say 'skipped the firmware boot entry (MYBOOT_NO_REGISTER=1). To add it yourself:'
+            Say "  bcdedit /copy '{bootmgr}' /d $label"
+            Say "  bcdedit /set '<new-guid>' device partition=$root"
+            Say "  bcdedit /set '<new-guid>' path $loaderPath"
+            Say "  bcdedit /set '{fwbootmgr}' displayorder '<new-guid>' /addlast"
+        }
+
+        # --- the two jobs ------------------------------------------------------------
+        function Install-MyBoot {
+            $register = $env:MYBOOT_NO_REGISTER -ne '1'
+            $loader = Save-VerifiedLoader
+            $esp = Open-Esp
+            try {
+                if ($register -and $esp.Root -notmatch '^[A-Za-z]:$') {
+                    throw "MYBOOT_ESP must be a drive letter such as S: to add the boot entry (or set MYBOOT_NO_REGISTER=1)."
+                }
+                Say "using ESP: $($esp.Root)"
+                Install-Files $esp.Root $loader
+                if ($register) { Register-MyBoot $esp.Root } else { Show-ManualRegistration $esp.Root }
+            } finally { Close-Esp $esp }
+
+            if (Test-SecureBoot) {
+                Warn 'Secure Boot is ON. MyBoot is not signed yet, so your PC will refuse to start it.'
+                Warn 'Turn Secure Boot off in the firmware settings before you pick MyBoot.'
+            }
+            Ok "Done. Restart and pick '$label' from the firmware boot menu (F12/F9/F2/Esc, varies by maker)."
+            Say 'Your existing bootloader is untouched -- keep it as a fallback until MyBoot is proven.'
+        }
+
+        function Uninstall-MyBoot {
+            $esp = Open-Esp
+            try {
+                Say "using ESP: $($esp.Root)"
+                $entryRemoved = Unregister-MyBoot $esp.Root
+                $filesRemoved = Remove-Files $esp.Root
+            } finally { Close-Esp $esp }
+            if ($entryRemoved -or $filesRemoved) { Ok 'MyBoot uninstalled. Your other loaders were never touched.' }
+            else { Say 'MyBoot is not installed here; nothing to remove.' }
+        }
+
+        # --- run ------------------------------------------------------------------------
+        $workFolder = $PSScriptRoot
+        $exitCode = 1
+        try {
+            Assert-Supported
+            if ($env:MYBOOT_UNINSTALL -eq '1') { Uninstall-MyBoot } else { Install-MyBoot }
+            $exitCode = 0
+        } catch {
+            Fail $_.Exception.Message
+            Fail 'MyBoot stopped here. Your existing bootloader was not changed.'
+        } finally {
+            # Only the files this run created, then the folder if nothing else is in it.
+            foreach ($file in 'myboot.efi', 'myboot.efi.sha256', 'install-myboot.ps1') {
+                Remove-Item -LiteralPath (Join-Path $workFolder $file) -Force -ErrorAction SilentlyContinue
+            }
+            try { [IO.Directory]::Delete($workFolder) } catch { Warn "left the temporary folder $workFolder behind." }
+        }
+        if ($holdWindow) { Read-Host 'Press Enter to close this window' | Out-Null }
+        exit $exitCode
+    }
+
+    # ==========================================================================
+    # The launcher. Runs in the window the command was pasted into.
+    # ==========================================================================
+    $identity = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    $isAdmin  = $identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+    # An elevated process does not inherit this window's variables, so the options go
+    # into the file as assignments.
+    $settings = @{}
+    foreach ($name in 'MYBOOT_REPO', 'MYBOOT_TAG', 'MYBOOT_ESP', 'MYBOOT_NO_REGISTER', 'MYBOOT_MAKE_DEFAULT', 'MYBOOT_UNINSTALL') {
+        $settings[$name] = [Environment]::GetEnvironmentVariable($name)
+    }
+    if ($Uninstall) { $settings['MYBOOT_UNINSTALL'] = '1' }
+    $lines = @(foreach ($name in $settings.Keys) {
+        "`$env:$name = '$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($settings[$name]))'"
+    })
+    $lines += "`$holdWindow = `$$(-not $isAdmin)"
+    $lines += $installer.ToString()
+
+    $folder = Join-Path ([IO.Path]::GetTempPath()) "myboot-$([Guid]::NewGuid().ToString('N'))"
+    $file   = Join-Path $folder 'install-myboot.ps1'
+    New-Item -ItemType Directory -Path $folder | Out-Null
+    # With a BOM: Windows PowerShell reads a file without one in the old ANSI code page.
+    [IO.File]::WriteAllText($file, ($lines -join "`r`n"), (New-Object Text.UTF8Encoding($true)))
+
+    # Windows PowerShell by full path. A 32-bit process reaches the 64-bit one (which has
+    # bcdedit) through Sysnative.
+    $system = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { 'Sysnative' } else { 'System32' }
+    $powershell = "$env:SystemRoot\$system\WindowsPowerShell\v1.0\powershell.exe"
+
+    if ($isAdmin) {
+        & $powershell -NoProfile -ExecutionPolicy Bypass -File $file
+        if ($LASTEXITCODE -ne 0) { throw 'MyBoot did not finish; the reason is in the [fail] line above.' }
+        return
+    }
+
+    Write-Host '[myboot] MyBoot needs administrator rights. Choose Yes when Windows asks;' -ForegroundColor Cyan
+    Write-Host '[myboot] it then continues in a new administrator PowerShell window.' -ForegroundColor Cyan
+    try {
+        Start-Process $powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$file`""
+    } catch {
+        [IO.File]::Delete($file)
+        [IO.Directory]::Delete($folder)
+        throw "Administrator rights were not given, so nothing was changed. Run the command again and choose Yes. ($($_.Exception.Message))"
+    }
+} $Uninstall.IsPresent

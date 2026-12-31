@@ -186,21 +186,32 @@ no POSIX `sh`/`sudo`/`efibootmgr`, so it's a separate implementation of the same
 "never destroy, just add" contract:
 
 ```powershell
-irm https://raw.githubusercontent.com/ctrl-routing-Mosesgarlic/Myboot/main/install.ps1 | iex
+powershell -c "irm https://raw.githubusercontent.com/myboot-bootloader/Myboot/main/install.ps1 | iex"
 ```
 
-It self-elevates (a UAC prompt takes the place of `sudo`), finds the EFI System
-Partition via `Get-Partition` (mounting it to a spare drive letter only if it isn't
-already mounted, and unmounting it again when done), places
+Paste it into any terminal (Windows PowerShell, PowerShell 7 or Command Prompt) and press
+Enter. Windows asks for permission (the UAC prompt takes the place of `sudo`); choose
+**Yes**, and a new administrator PowerShell window opens and installs MyBoot. That window stays open until you press Enter, so you can read the result,
+and the terminal you pasted into stays open too. In a terminal that is already elevated, it
+installs right there instead.
+
+It finds the EFI System Partition that Windows started from (mounting it to a spare drive
+letter only if it isn't already mounted, and unmounting it again when done), places
 `\EFI\MyBoot\BOOTX64.EFI` + `config.toml` exactly as the Linux installer does, and
 registers a UEFI firmware boot entry with `bcdedit /copy {bootmgr}` +
 `bcdedit /set {fwbootmgr} displayorder` (the Windows equivalent of `efibootmgr
---create`). Same environment-variable knobs as `install.sh`: `MYBOOT_REPO`,
-`MYBOOT_TAG`, `MYBOOT_ESP` (a drive letter, e.g. `S:`), `MYBOOT_NO_REGISTER=1`,
-`MYBOOT_MAKE_DEFAULT=1`.
+--create`). It needs a 64-bit Intel or AMD PC. Running it again updates MyBoot and keeps
+your config, the one entry and its place in the order.
 
-To remove the entry: `bcdedit /enum firmware` to find MyBoot's GUID, then
-`bcdedit /delete <guid>` and delete `\EFI\MyBoot` from the ESP.
+Same environment-variable knobs as `install.sh`, set in the terminal before you paste the
+command: `MYBOOT_REPO`, `MYBOOT_TAG`, `MYBOOT_ESP` (a drive letter, e.g. `S:`),
+`MYBOOT_NO_REGISTER=1`, `MYBOOT_MAKE_DEFAULT=1`.
+
+To remove the firmware entry and `\EFI\MyBoot`, paste this the same way:
+
+```powershell
+powershell -c "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/myboot-bootloader/Myboot/main/install.ps1))) -Uninstall"
+```
 
 ---
 
